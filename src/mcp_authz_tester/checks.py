@@ -15,6 +15,7 @@ from collections import Counter
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Any
+from urllib.parse import urlsplit
 
 import httpx2
 from mcp import Client, MCPError
@@ -222,7 +223,7 @@ async def _tool_names(url: str, token: str) -> tuple[set[str], bool]:
     try:
         async with (
             asyncio.timeout(TIMEOUT_S),
-            _http(token) as http,
+            _http(url, token) as http,
             Client(
                 streamable_http_client(url, http_client=http), read_timeout_seconds=TIMEOUT_S
             ) as client,
@@ -286,9 +287,19 @@ def _verdict(kind: str, reply: Reply, *, strict: bool = False) -> Verdict:
     return Verdict.PASS
 
 
-def _http(token: str | None, hooks: dict[str, Any] | None = None) -> httpx2.AsyncClient:
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
-    return httpx2.AsyncClient(headers=headers, timeout=TIMEOUT_S, event_hooks=hooks)
+async def _no_redirect(response: httpx2.Response) -> None:
+    """The MCP client follows redirects within the origin, which would send the token elsewhere."""
+    response.headers.pop("location", None)
+
+
+def _http(url: str, token: str | None, *hooks: Any) -> httpx2.AsyncClient:
+    return httpx2.AsyncClient(
+        headers={"Authorization": f"Bearer {token}"} if token else {},
+        timeout=TIMEOUT_S,
+        event_hooks={"response": [_no_redirect, *hooks]},
+        # A proxy from the environment only passes https through. Over http it would read the token.
+        trust_env=urlsplit(url).scheme == "https",
+    )
 
 
 async def _call(url: str, token: str | None, check: Check) -> tuple[Reply, str]:
@@ -309,7 +320,7 @@ async def _call(url: str, token: str | None, check: Check) -> tuple[Reply, str]:
     try:
         async with (
             asyncio.timeout(TIMEOUT_S),  # the client's own timeouts restart with every byte
-            _http(token, {"response": [record]}) as http,
+            _http(url, token, record) as http,
             Client(
                 streamable_http_client(url, http_client=http),
                 read_timeout_seconds=TIMEOUT_S,
@@ -330,8 +341,10 @@ async def _call(url: str, token: str | None, check: Check) -> tuple[Reply, str]:
                 return Reply.UNAUTHORIZED, ""
             if connecting == 403:
                 return Reply.TURNED_AWAY, ""
-            http_status = f"HTTP {connecting}, " if connecting >= 400 else ""
+            http_status = f"HTTP {connecting}, " if connecting >= 300 else ""
             return Reply.ERROR, f" before the tool was called ({http_status}{type(e).__name__})"
+    if outcome and 300 <= called < 400 and outcome[0] not in (Reply.EXPOSED, Reply.LEAKED):
+        return Reply.ERROR, f" (HTTP {called}, a redirect)"  # it says nothing about access
     return outcome or (Reply.ERROR, "")
 
 
@@ -370,7 +383,7 @@ def _failure(error: Exception, status: int, check: Check) -> tuple[Reply, str]:
         return Reply.DENIED, ""
     if code == INVALID_PARAMS and 0 < status < 500:
         return Reply.REFUSED, f" with MCP error {code}"
-    http = f"HTTP {status}, " if status >= 400 else ""
+    http = f"HTTP {status}, " if status >= 300 else ""
     mcp = f" {code}" if code is not None else ""
     return Reply.ERROR, f" ({http}{type(error).__name__}{mcp})"
 

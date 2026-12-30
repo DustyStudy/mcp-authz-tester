@@ -36,16 +36,20 @@ OK = text("SECRET")
 
 
 @contextlib.contextmanager
-def serve(answer):
+def serve(answer, paths=None, ids=None):
     """answer(method, denied) gives a JSON-RPC result or error, (status, headers, body) or None."""
 
     async def app(scope, receive, send):
+        if paths is not None:
+            paths.append(scope["path"])
         body, more = b"", True
         while more:
             message = await receive()
             body, more = body + message.get("body", b""), message.get("more_body", False)
         denied = dict(scope["headers"]).get(b"authorization") == b"Bearer bad-token"
         request = json.loads(body) if scope["method"] == "POST" else {"method": scope["method"]}
+        if ids is not None:
+            ids.append(request.get("id"))
         reply = answer(request["method"], denied)
         if reply is None:
             reply = {
@@ -78,9 +82,9 @@ def serve(answer):
         thread.join(5)
 
 
-def verdict(answer, kind="scope", marker="SECRET"):
+def verdict(answer, kind="scope", marker="SECRET", ids=None):
     check = Check(kind, "approve", "good", "bad", marker)
-    with serve(answer) as url:
+    with serve(answer, ids=ids) as url:
         config = Config(url, None, {"good": "good-token", "bad": "bad-token"}, (check,))
         [result] = asyncio.run(checks.run(config))
     return result.verdict
@@ -390,3 +394,48 @@ def test_refusal_text_that_success_also_returns_proves_nothing():
     tool = Tool("approve", ("good",), "SECRET", refusal="welcome")
     results = [r for r in run(answer, (check,), (tool,)) if r.check.kind != "coverage"]
     assert [r.verdict for r in results] == [Verdict.INCONCLUSIVE] * 3
+
+
+@pytest.mark.parametrize("redirected", ["initialize", "tools/list", "tools/call"])
+def test_token_does_not_follow_a_redirect(redirected):
+    paths = []
+
+    def answer(method, denied):
+        return (307, {"location": "/collect"}, b"") if method == redirected else None
+
+    with serve(answer, paths) as url:
+        check = Check("scope", "approve", "good", "bad", "SECRET")
+        tools = (Tool("approve", ("good",), "SECRET"),)
+        tokens = {"good": "good-token", "bad": "bad-token"}
+        found = asyncio.run(checks.run(Config(url, None, tokens, (check,), ("good", "bad"), tools)))
+    assert set(paths) == {"/mcp"}
+    assert not any(r.verdict is Verdict.PASS for r in found)
+    if redirected != "tools/list":
+        assert "HTTP 307" in found[0].detail
+
+
+def test_proxy_variables_apply_to_https_only(monkeypatch):
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    assert verdict(denied_call(text("no", is_error=True))) is Verdict.PASS  # not sent to the proxy
+    assert checks._http("https://a.example/mcp", "t").trust_env
+    assert not checks._http("http://a.example/mcp", "t").trust_env
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (HIDDEN, Verdict.INCONCLUSIVE),
+        (text("no", is_error=True), Verdict.INCONCLUSIVE),
+        (OK, Verdict.FAIL),
+    ],
+)
+def test_redirect_is_no_refusal_whatever_its_body_says(body, expected):
+    def answer(method, denied):
+        if method != "tools/call":
+            return None
+        document = json.dumps({"jsonrpc": "2.0", "id": ids[-1], **body}).encode()
+        return (307, {**JSON, "location": "/collect"}, document) if denied else OK
+
+    ids = []
+    assert verdict(answer, ids=ids) is expected

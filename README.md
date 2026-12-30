@@ -10,6 +10,8 @@ Signing users in is only half of MCP security. The server must also reject token
 
 [Quick start](#quick-start) · [Test your server](#test-your-server) · [Access policy](#access-policy) · [Results](#results) · [Evidence](#evidence) · [GitHub Action](#github-action) · [Tested with](#tested-with) · [Limits](#limits)
 
+**What's new:** v0.1.0 is the first release. See the [changelog](CHANGELOG.md).
+
 A 108-second film (narrated):
 
 https://github.com/user-attachments/assets/31483f7d-b674-4036-94a0-6d8646f95d1f
@@ -180,7 +182,7 @@ permissions:
 
 steps:
   - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-  - uses: DustyStudy/mcp-authz-tester@<commit SHA>
+  - uses: DustyStudy/mcp-authz-tester@v0.1.0 # or the full commit SHA of the release
     with:
       config: authz.toml
       expected-url: ${{ vars.MCP_URL }}
@@ -191,6 +193,7 @@ steps:
 ```
 
 - Access tokens usually expire within the hour, so fetch fresh ones from your identity provider in an earlier step instead of storing them. Mask each one with `echo "::add-mask::$TOKEN"` before you write it to `$GITHUB_ENV`, or later steps show it in the log. An expired JWT gives `INCONCLUSIVE`, never `PASS`.
+- Releases are immutable, so a version tag such as `v0.1.0` never moves to other code.
 - Alerts need a public repository or GitHub Advanced Security. Without either, set `upload-sarif: "false"`: the job still fails, and the log shows the results.
 - An alert closes when its check passes again. An `INCONCLUSIVE` result, such as an outage, keeps it open.
 - The upload step may warn about an "inconsistent fingerprint value". It is harmless: the tester sets its own fingerprints, so that each alert keeps following the same check.
@@ -227,9 +230,10 @@ The lab uses throwaway passwords and listens on loopback only.
 
 - It tests the calls you list. `coverage` sees only the tools the server lists for your roles, so a tool that is hidden from all of them but still callable goes unnoticed.
 - It supports MCP over Streamable HTTP, not stdio.
+- It never follows a redirect, so that a token goes only to the URL in the config. If a check reports HTTP 307 or 308, use the final URL. Proxy variables such as `HTTPS_PROXY` apply to `https` URLs only.
 - `audience` needs JWT access tokens, because it compares their issuer, audience and scopes. Opaque tokens give `INCONCLUSIVE`. It can't verify signatures, so use a denied token that works at its own service. Roles and custom permission claims are not compared.
 - Without `refusal`, a tool that fails for another reason, only for the denied user, looks the same as a refusal. So does an expired opaque token if the server accepts it at first and rejects it inside the tool.
-- Without `refusal`, `cross_user` passes when the denied call succeeds without the marker, because that is how a search hides another user's data. Pick a marker that is in the data itself.
+- Without `refusal`, `cross_user` passes when the denied call succeeds without the marker, because that is how a search hides another user's data. Pick a marker that is in the data itself. With `refusal`, a successful call whose text matches also passes, so use `scope` or a `[[tool]]` entry for tools that change data.
 - It looks for the marker in the tool's result or MCP error, not in log messages or in the body of an HTTP error.
 - It doesn't check whether your server forwards the user's token to other services. That can't be seen from outside.
 
