@@ -1,0 +1,16 @@
+# Changelog
+
+What changed in each release, and what to do when you upgrade.
+
+## v0.1.0 (2026-12-30)
+
+First release: a command-line tool and a GitHub Action that call a running MCP server with your test tokens and report whether it enforces who may do what.
+
+- **Six checks.** `audience`, `token`, `scope` and `cross_user` test the calls you choose. `access` and `coverage` test an [access policy](README.md#access-policy) that lists who may use each tool.
+- **No pass without proof.** The call that must be refused goes first, and the allowed call must then work. Anything unproven is `INCONCLUSIVE`, which never exits 0. Set `refusal` to also check why a call was refused.
+- **GitHub Action.** Failures become code scanning alerts, and the job summary shows each tool and role.
+- **Destination lock.** `--expect-url`, or `expected-url` in the Action, stops the run before any token is sent if the config names another server.
+- **Evidence.** `--json` writes a report of what was tested and what earned each `PASS`, without tokens or response text. `--summary` writes the same as Markdown.
+- **Tested with** FastMCP, mcp-toolkit and trimrag, using tokens from Keycloak. See the [results](README.md#tested-with).
+
+It needs Python 3.12 or newer and supports MCP over Streamable HTTP, not stdio. The rest is under [Limits](README.md#limits). Before 1.0, a minor release may change the config format or the output.
