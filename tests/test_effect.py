@@ -14,103 +14,127 @@ from mcp_authz_tester.config import Check, Config, ConfigError, Effect, Tool, lo
 
 P, F, I = Verdict.PASS, Verdict.FAIL, Verdict.INCONCLUSIVE  # noqa: E741
 NO = "needs the notes:write scope"
-ARGS, SHOWS = {"text": "hello {unique}"}, "hello {unique}"
 
 
 def app(url, flaw, stored):
     """The demo server, with a tool that stores a note and one that lists the notes."""
     server = build(url, ())
+    looks = []
 
     @server.tool()
-    def save(text: str) -> str:
-        user = get_access_token().subject
-        allowed = "notes:write" in get_access_token().scopes
-        if (allowed and flaw != "lost") or flaw in ("early", "unread"):
-            stored.append((user, text))
-        elif not allowed and flaw == "late":
+    def save(note: dict[str, list[str]]) -> str:
+        user, allowed = get_access_token().subject, "notes:write" in get_access_token().scopes
+        [text] = note["lines"]
+        if allowed:
+            if flaw != "lost" and (flaw, user) != ("lost for carol", "carol"):
+                stored.append((user, text))
+            return f"Saved {text}"
+        if flaw == "late":
             threading.Timer(0.1, stored.append, [(user, text)]).start()
-        elif not allowed and flaw in ("own", "silent"):
+        elif flaw in ("early", "silent", "own", "private", "leaky"):
             stored.append((user, text))
-        if flaw == "silent" and not allowed:
+        if flaw == "silent":
             return "Thanks"
-        if not allowed:
-            raise ToolError("Saving needs the notes:write scope.")
-        return "Saved"
+        raise ToolError("Saving needs the notes:write scope.")
 
     @server.tool()
-    def notes() -> str:
-        if flaw == "unread":
-            raise ToolError("Try again later.")
+    def notes(having: str) -> str:
         user = get_access_token().subject
-        return "\n".join(["Notes:", *(t for u, t in stored if flaw != "own" or u == user)])
+        looks.append(user)
+        if flaw == "unread" or (flaw == "unread once" and len(looks) == 1):
+            raise ToolError("Try again later.")
+        if flaw in ("private", "closed") and user in ("alice", "eve"):
+            raise ToolError("You may not read notes.")
+        found = [t for u, t in stored if having in t and (u == user or user == "auditor")]
+        if flaw == "own":  # not even the auditor sees the notes of users without the scope
+            found = [t for u, t in stored if u == user or (user == "auditor" and u == "bob")]
+        if flaw == "leaky" and found and user != "auditor":
+            raise ToolError(f"Cannot show {found}")
+        if flaw == "leaky":
+            found = [t for u, t in stored if u in ("bob", "carol")]
+        if flaw == "private":
+            found = [t for u, t in stored if u == user or (user == "auditor" and u == "carol")]
+        return "\n".join(["Notes:", *found])
 
     return server.streamable_http_app()
 
 
-def results(kind="access", flaw=None, args=ARGS, shows=SHOWS, wait=0.3, stored=(), reader="bob"):
-    effect = Effect(Check("effect", "notes", reader, "", shows), wait)
-    tokens = {"alice": mint("alice", "notes:read"), "bob": mint("bob", "notes:read notes:write")}
-    tokens["eve"] = mint("eve", "notes:read")
-    refusal = "needs the notes:write scope"
+ARGS = {"note": {"lines": ["hello {unique}"]}}
+TOKENS = {name: mint(name, "notes:read") for name in ("alice", "eve", "auditor")}
+TOKENS |= {name: mint(name, "notes:read notes:write") for name in ("bob", "carol")}
+
+
+def results(kind="access", flaw=None, wait=0.3, allow=("bob",), effect=True):
+    read = Check("effect", "notes", "auditor", "", "hello {unique}", {"having": "{unique}"})
+    seen = Effect(read, wait) if effect else None
+    call = {"marker": "Saved hello {unique}" if effect else "Saved", "args": ARGS, "refusal": NO}
     if kind == "access":
-        tools = (Tool("save", ("bob",), "Saved", args, refusal=refusal, effect=effect),)
-        parts = {"roles": ("alice", "eve", "bob"), "tools": tools}
+        tools = (Tool("save", allow, **call, effect=seen),)
+        parts = {"roles": ("alice", "eve", *allow), "tools": tools}
     else:
-        check = Check(kind, "save", "bob", "alice", "Saved", args, refusal=refusal, effect=effect)
-        parts = {"checks": (check,)}
-    with run_app(lambda url: app(url, flaw, list(stored))) as url:
-        found = asyncio.run(checks.run(Config(url, None, tokens, **parts)))
+        parts = {"checks": (Check(kind, "save", "bob", "alice", **call, effect=seen),)}
+    with run_app(lambda url: app(url, flaw, [])) as url:
+        found = asyncio.run(checks.run(Config(url, None, TOKENS, **parts)))
     return [r for r in found if r.check.kind == kind]
 
 
 @pytest.mark.parametrize(
-    ("flaw", "access", "scope"),
+    ("flaw", "access", "one"),
     [
         (None, [P, P, P], P),
+        ("closed", [P, P, P], P),  # the denied users may not read, but the auditor can
         ("early", [F, F, P], F),  # refused after the write
         ("late", [F, F, P], F),  # refused, and written later
         ("own", [F, F, P], F),  # written where only the denied user can see it
+        ("leaky", [F, F, P], F),  # the same, and shown in an error
         ("silent", [F, F, P], F),  # neither refused nor done, says the reply
         ("lost", [I, I, I], I),  # the allowed write is never seen
         ("unread", [I, I, I], I),  # the notes can't be read
+        ("unread once", [I, P, P], I),  # not after the first denied call
     ],
 )
-def test_verdict_follows_the_data_and_not_the_reply(flaw, access, scope):
+def test_verdict_follows_the_data_and_not_the_reply(flaw, access, one):
     assert [r.verdict for r in results(flaw=flaw)] == access
-    assert [r.verdict for r in results("scope", flaw)] == [scope]
+    for kind in ("scope", "cross_user"):
+        assert [r.verdict for r in results(kind, flaw)] == [one]
+
+
+@pytest.mark.parametrize("flaw", ["private", "lost for carol"])
+def test_every_allowed_change_must_be_seen(flaw):
+    """If the reader misses one user's changes, it may miss a denied user's too."""
+    found = results(flaw=flaw, allow=("bob", "carol"))
+    assert {r.verdict for r in found} == {I}
+    assert all("effect of an allowed call was not seen" in r.detail for r in found)
+
+
+def test_lost_connection_while_looking_as_the_denied_user_proves_nothing(monkeypatch):
+    real = checks._call
+
+    async def call(url, token, check, header=""):
+        if check.tool == "notes" and token == TOKENS["alice"]:
+            return checks.Reply.ERROR, " (HTTP 503)"
+        return await real(url, token, check, header)
+
+    monkeypatch.setattr(checks, "_call", call)
+    assert [r.verdict for r in results()] == [I, P, P]
 
 
 def test_without_an_effect_the_early_write_is_missed():
-    """The gap this closes: if it ever fails, the README's limit is out of date."""
-    config = {"text": "x"}
-    tokens = {"alice": mint("alice", "notes:read"), "bob": mint("bob", "notes:read notes:write")}
-    check = Check("scope", "save", "bob", "alice", "Saved", config, refusal=NO)
-    with run_app(lambda url: app(url, "early", [])) as url:
-        [result] = asyncio.run(checks.run(Config(url, None, tokens, (check,))))
-    assert result.verdict is P
+    """The gap this closes. If this fails, the README's limit is out of date."""
+    assert results("scope", "early", effect=False)[0].verdict is P
 
 
 def test_change_after_the_wait_is_missed_as_documented():
     assert results("scope", "late", wait=0)[0].verdict is P
 
 
-@pytest.mark.parametrize(
-    ("flaw", "stored", "expected"),
-    [
-        (None, [], [P, P, P]),
-        (None, [("bob", "fixed")], [I, I, I]),  # left over from an earlier run
-        ("early", [], [F, I, I]),  # after the first denied write, the others prove nothing
-    ],
-)
-def test_fixed_record_needs_a_clean_start(flaw, stored, expected):
-    found = results(flaw=flaw, args={"text": "fixed"}, shows="fixed", stored=stored)
-    assert [r.verdict for r in found] == expected
-
-
-def test_reader_and_reason_are_reported_without_the_id():
-    [result] = results("scope", "early")
-    assert result.detail.endswith("expected text, but 'notes' then showed its effect")
-    assert result.check.args == ARGS  # so that the check's ID stays the same in every run
+def test_detail_says_what_was_seen_and_by_whom():
+    [failed], [closed] = results("scope", "early"), results("scope", "closed")
+    assert failed.detail.endswith("expected text, but 'notes' then showed its effect")
+    assert (
+        "'notes' showed no effect after 0.3 s (as the denied user it was refused" in closed.detail
+    )
+    assert failed.check.args == ARGS  # not the ID, so that the check's own ID never changes
 
 
 CONFIG = """
@@ -124,11 +148,22 @@ name = "save"
 allow = ["a"]
 args = { text = "hello {unique}" }
 marker = "Saved"
+refusal = "denied"
 [tool.effect]
-token = "a"
+token = "b"
 tool = "notes"
 marker = "hello {unique}"
 wait = 5
+"""
+
+SEQUENCE = """
+[[sequence]]
+rule = "only_after"
+token = "c"
+steps = [{ tool = "approve", marker = "ok" }]
+tool = "send"
+marker = "Sent"
+refusal = "denied"
 """
 
 
@@ -141,7 +176,7 @@ def loaded(tmp_path, monkeypatch, text):
 
 
 def test_config_is_read(tmp_path, monkeypatch):
-    read = Check("effect", "notes", "a", "", "hello {unique}")
+    read = Check("effect", "notes", "b", "", "hello {unique}")
     assert loaded(tmp_path, monkeypatch, CONFIG).tools[0].effect == Effect(read, 5.0)
     unset = loaded(tmp_path, monkeypatch, CONFIG.replace("wait = 5", ""))
     assert unset.tools[0].effect.wait == 2.0
@@ -155,6 +190,8 @@ def test_only_checks_of_a_users_rights_take_an_effect(tmp_path, monkeypatch, kin
     body = tool.replace("name =", "tool =").replace('allow = ["a"]', "")
     text = head.replace('roles = ["a", "b"]', 'audience = "x"') + check + body
     text = text.replace("[tool.effect]", "[check.effect]")
+    if kind in ("audience", "token"):
+        text = text.replace('refusal = "denied"', "")
     if kind in ("scope", "cross_user"):
         assert loaded(tmp_path, monkeypatch, text).checks[0].effect.wait == 5.0
     else:
@@ -165,17 +202,28 @@ def test_only_checks_of_a_users_rights_take_an_effect(tmp_path, monkeypatch, kin
 @pytest.mark.parametrize(
     ("old", "new", "message"),
     [
-        ('token = "a"', 'token = "pasted-secret-value"', "must be a name from"),
+        ('token = "b"', 'token = "pasted-secret-value"', "must be a name from"),
         ('tool = "notes"', 'tool = "save"', "another tool"),
         ("wait = 5", "wait = 61", "wait must be"),
         ("wait = 5", "wait = nan", "wait must be"),
         ("wait = 5", "wait = true", "wait must be"),
         ("wait = 5", "when = 5", "unknown key 'when'"),
         ("wait = 5", 'args = { q = "hello {unique}" }', "marker must not"),
-        ('allow = ["a"]', 'allow = ["a", "b"]', "must be refused"),
+        ('allow = ["a"]', 'allow = ["a", "b"]', "may not make the call"),
+        ('token = "b"', 'token = "a"', "may not make the call"),
+        ('refusal = "denied"', "", "refusal must be"),
+        ('marker = "hello {unique}"', 'marker = "hello"', "put {unique}"),
+        ('args = { text = "hello {unique}" }', "", "put {unique}"),
+        ("wait = 5", SEQUENCE, "no check, role or effect"),
     ],
 )
 def test_bad_config_is_refused(tmp_path, monkeypatch, old, new, message):
+    text = CONFIG.replace(old, new)
+    if new is SEQUENCE:  # its token is the effect's, which is no role
+        text = text.replace("[tokens]", '[tokens]\nc = "TOKEN_C"').replace(
+            'token = "b"', 'token = "c"'
+        )
+        monkeypatch.setenv("TOKEN_C", "secret-c")
     with pytest.raises(ConfigError, match=message) as e:
-        loaded(tmp_path, monkeypatch, CONFIG.replace(old, new))
+        loaded(tmp_path, monkeypatch, text)
     assert "pasted-secret-value" not in str(e.value)

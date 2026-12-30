@@ -16,6 +16,7 @@ from urllib.parse import urlsplit
 
 KINDS = ("audience", "scope", "cross_user", "token")
 RULES = ("only_after", "blocked_after")
+UNIQUE = "{unique}"  # in a check with an effect: replaced by a new ID for each call
 _TOP = {
     "url",
     "audience",
@@ -158,7 +159,7 @@ def load(path: Path) -> Config:
         _sequence(entry, f"sequence {i}", tokens, line)
         for i, (entry, line) in enumerate(_with_lines(source, "sequence", ordered), 1)
     )
-    _separate(sequences, checks, roles, tokens)
+    _separate(sequences, checks, tools, roles, tokens)
     header = _text(doc, "session_header", "config") if "session_header" in doc else ""
     if header and (not re.fullmatch(r"[A-Za-z0-9_-]+", header) or _RESERVED_HEADER.match(header)):
         raise ConfigError("session_header must be the name of a header that MCP does not use")
@@ -201,7 +202,7 @@ def _check(entry: Any, where: str, tokens: dict[str, str], line: int) -> Check:
     if denied and tokens[allowed] == tokens[denied]:
         raise ConfigError(f"{where}: both names stand for the same token")
     args, marker, refusal = _call(entry, tool, where)
-    effect = _effect(entry, tool, where, tokens)
+    effect = _effect(entry, tool, where, tokens, (allowed,))
     return Check(kind, tool, allowed, denied, marker, args, line, refusal, effect=effect)
 
 
@@ -220,13 +221,15 @@ def _tool(
             "reason in untested, without args and marker"
         )
     args, marker, refusal = _call(entry, name, where)
-    effect = _effect(entry, name, where, tokens)
+    effect = _effect(entry, name, where, tokens, allow)
     if effect and len(allow) == len(roles):
         raise ConfigError(f"{where}: effect needs a role that must be refused")
     return Tool(name, allow, marker, args, line, refusal, effect=effect)
 
 
-def _effect(entry: dict[str, Any], tool: str, where: str, tokens: dict[str, str]) -> Effect | None:
+def _effect(
+    entry: dict[str, Any], tool: str, where: str, tokens: dict[str, str], allowed: tuple[str, ...]
+) -> Effect | None:
     if "effect" not in entry:
         return None
     effect, where = entry["effect"], f"{where}, effect"
@@ -241,7 +244,18 @@ def _effect(entry: dict[str, Any], tool: str, where: str, tokens: dict[str, str]
     wait = effect.get("wait", 2.0)
     if type(wait) not in (int, float) or not 0 <= wait <= 60:
         raise ConfigError(f"{where}: wait must be a number of seconds from 0 to 60")
+    if tokens[token] in [tokens[name] for name in allowed]:
+        raise ConfigError(
+            f"{where}: token must be of a user who may not make the call, or it would only show "
+            "that users see their own changes"
+        )
+    # Without it, any other error of the denied call would look like the refusal.
+    _text(entry, "refusal", where)
     args, marker, _ = _call(effect, read, where)
+    if UNIQUE not in marker or UNIQUE not in json.dumps(entry.get("args", {}), default=str):
+        raise ConfigError(
+            f"{where}: put {UNIQUE} in the args of the call and in the marker of the effect"
+        )
     return Effect(Check("effect", read, token, "", marker, args), float(wait))
 
 
@@ -279,18 +293,20 @@ def _sequence(entry: Any, where: str, tokens: dict[str, str], line: int) -> Sequ
 def _separate(
     sequences: tuple[Sequence, ...],
     checks: tuple[Check, ...],
+    tools: tuple[Tool, ...],
     roles: tuple[str, ...],
     tokens: dict[str, str],
 ) -> None:
     """A server may keep history per user, so another test's calls could decide a rule's result."""
     others = {name for c in checks for name in (c.allowed, c.denied) if name} | set(roles)
+    others |= {c.effect.read.allowed for c in (*checks, *tools) if c.effect}
     taken = {tokens[name] for name in others}
     called: set[tuple[str, str]] = set()
     for i, sequence in enumerate(sequences, 1):
         check, token = sequence.check, tokens[sequence.check.allowed]
         if token in taken:
             raise ConfigError(
-                f"sequence {i}: use the token of a test user that no check and no role uses"
+                f"sequence {i}: use the token of a test user that no check, role or effect uses"
             )
         steps = {(token, step.tool) for step in check.steps}
         if steps & called:
