@@ -83,11 +83,6 @@ data "aws_iam_policy_document" "tools_trust" {
       type        = "Service"
       identifiers = ["lambda.amazonaws.com"]
     }
-    condition {
-      test     = "StringEquals"
-      variable = "aws:SourceAccount"
-      values   = [var.account_id]
-    }
   }
 }
 
@@ -187,7 +182,7 @@ data "aws_iam_policy_document" "gateway_trust" {
     condition {
       test     = "ArnLike"
       variable = "aws:SourceArn"
-      values   = ["${local.agentcore}:*"]
+      values   = ["${local.agentcore}:gateway/${local.name}-*"]
     }
   }
 }
@@ -343,7 +338,9 @@ locals {
       EOT
     }
   }
-  order = keys(local.policies)
+  # The plain permit first: AWS checks each new policy against the whole engine, and a rule that
+  # forbids what nothing permits yet could be refused as "too restrictive".
+  order = concat(["PlainCalls"], [for name in keys(local.policies) : name if name != "PlainCalls"])
 }
 
 # aws_bedrockagentcore_policy takes only plain Cedar (provider 6.75), not temporal policies.

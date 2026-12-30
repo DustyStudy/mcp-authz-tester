@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import logging
 import secrets
 import subprocess
 import sys
@@ -98,6 +99,8 @@ def main() -> int:
         for user in (r.check.allowed for r in rules)
     }
     config = Config(out["gateway_url"], None, tokens, sequences=rules, session_header=SESSION)
+    # As in cli.py: the MCP client logs parts of bad responses, and one could repeat a token.
+    logging.disable(logging.CRITICAL)
     results: list[Result] = asyncio.run(run(config))
     report(results)
     expected = [verdict for _, pair in RULES for verdict in pair]

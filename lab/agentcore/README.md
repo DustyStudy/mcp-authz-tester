@@ -8,7 +8,7 @@ Creates a small Amazon Bedrock AgentCore gateway with rules about call order, te
 | No deletion before the approval | a call while the approval is running | blocked both times |
 | The same for archiving, with a planted mistake in the policy | a call while the approval is running | blocked, then `FAIL` |
 
-It needs Terraform 1.10 or newer, AWS credentials that can create the resources in `main.tf`, the tester (`pip install .`) and `boto3`. Costs are per call, and one run makes about 20 calls, so expect less than a cent. Destroy it when you are done.
+It needs Terraform 1.10 or newer, AWS credentials that can create the resources in `main.tf`, the tester (`pip install .`) and `boto3`. Costs are per call, and one run makes 15 tool calls, so expect less than a cent. Destroy it when you are done.
 
 ```bash
 cd lab/agentcore
@@ -20,5 +20,9 @@ python run.py
 terraform plan -destroy -out destroy.tfplan
 terraform apply destroy.tfplan
 ```
+
+AWS records the answer to a call shortly after the call completes, and the tester does not wait for that. If a result is not as expected, run it again before you trust the difference.
+
+Besides creating the resources, your credentials need `bedrock-agentcore:InvokeGateway` and `bedrock-agentcore:ManageResourceScopedPolicy` for the policies, and `cognito-idp:AdminSetUserPassword` and `cognito-idp:AdminInitiateAuth` for `run.py`.
 
 The state stays on your computer and holds no password: `run.py` gives each test user a new random one for every run. The stack is for commercial AWS regions, because temporal policies are not available in GovCloud.
