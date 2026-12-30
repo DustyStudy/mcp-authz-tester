@@ -307,7 +307,7 @@ locals {
     NoEmailAfterRead = {
       mode      = "FAIL_ON_ANY_FINDINGS"
       statement = <<-EOT
-        forbid (principal, action == ${local.action["send_email"]}, ${local.gateway})
+        forbid (principal is AgentCore::OAuthUser, action == ${local.action["send_email"]}, ${local.gateway})
         when temporal {
           formerly within 1h ${local.action["read_customer"]}::response{ eventResource: resource }
         };
@@ -317,7 +317,7 @@ locals {
     DeleteOnceApproved = {
       mode      = "FAIL_ON_ANY_FINDINGS"
       statement = <<-EOT
-        permit (principal, action == ${local.action["delete_customer"]}, ${local.gateway})
+        permit (principal is AgentCore::OAuthUser, action == ${local.action["delete_customer"]}, ${local.gateway})
         when temporal {
           formerly within 1h ${local.action["approve_deletion"]}::response{
             eventResource: resource, input.customer: context.input.customer
@@ -329,7 +329,7 @@ locals {
     ArchiveOnceAsked = {
       mode      = "FAIL_ON_ANY_FINDINGS"
       statement = <<-EOT
-        permit (principal, action == ${local.action["archive_customer"]}, ${local.gateway})
+        permit (principal is AgentCore::OAuthUser, action == ${local.action["archive_customer"]}, ${local.gateway})
         when temporal {
           formerly within 1h ${local.action["approve_archive"]}::request{
             eventResource: resource, input.customer: context.input.customer
