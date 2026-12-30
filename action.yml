@@ -20,6 +20,14 @@ inputs:
       Upload the results to GitHub code scanning ("true" or "false"). It needs the job permission
       `security-events: write`, and a public repository or GitHub Advanced Security.
     default: "true"
+  expected-url:
+    description: >-
+      The exact server URL the config must name. Set it from a protected environment, so that
+      a changed config can't send your tokens elsewhere. An empty value never matches.
+    default: any
+  deployment:
+    description: ID of the deployment under test, such as its commit or image digest, for the report.
+    default: ""
   python-version:
     description: Python used to run the tester, 3.12 or newer.
     default: "3.12"
@@ -31,6 +39,9 @@ outputs:
   sarif-file:
     description: Path of the SARIF file. Empty if the config was unusable.
     value: ${{ steps.test.outputs.sarif }}
+  report-file:
+    description: Path of the JSON evidence report. Empty if the config was unusable.
+    value: ${{ steps.test.outputs.report }}
 
 runs:
   using: composite
@@ -59,15 +70,26 @@ runs:
       shell: bash
       env:
         CONFIG: ${{ inputs.config }}
+        DEPLOYMENT: ${{ inputs.deployment }}
+        EXPECTED_URL: ${{ inputs.expected-url }}
       run: |
         venv="$RUNNER_TEMP/mcp-authz-tester-venv"
         bin="$venv/bin"; [ -d "$bin" ] || bin="$venv/Scripts"
         sarif="$RUNNER_TEMP/mcp-authz-tester.sarif"
-        rm -f "$sarif"
+        report="$RUNNER_TEMP/mcp-authz-tester.json"
+        rm -f "$sarif" "$report"
+        options=(--sarif "$sarif" --json "$report" --summary "$GITHUB_STEP_SUMMARY")
+        options+=("--deployment=$DEPLOYMENT")
+        if [ "$EXPECTED_URL" = any ]; then
+          echo "::notice::expected-url is not set, so the config decides where the tokens go"
+        else
+          options+=("--expect-url=$EXPECTED_URL")
+        fi
         code=0
-        "$bin/python" -I -m mcp_authz_tester.cli --sarif "$sarif" -- "$CONFIG" || code=$?
+        "$bin/python" -I -m mcp_authz_tester.cli "${options[@]}" -- "$CONFIG" || code=$?
         echo "code=$code" >> "$GITHUB_OUTPUT"
         if [ -f "$sarif" ]; then echo "sarif=$sarif" >> "$GITHUB_OUTPUT"; fi
+        if [ -f "$report" ]; then echo "report=$report" >> "$GITHUB_OUTPUT"; fi
 
     - name: Upload the results
       if: inputs.upload-sarif == 'true' && steps.test.outputs.sarif != ''

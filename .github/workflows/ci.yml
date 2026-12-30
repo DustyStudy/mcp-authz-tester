@@ -156,6 +156,7 @@ jobs:
         uses: ./
         with:
           config: correct.toml
+          deployment: ${{ github.sha }}
           upload-sarif: "false"
 
       - name: Flawed server
@@ -174,13 +175,25 @@ jobs:
           config: missing.toml
           upload-sarif: "false"
 
+      # As an unset variable gives it. The action must stop, not run without the lock.
+      - name: Empty expected URL
+        id: unlocked
+        continue-on-error: true
+        uses: ./
+        with:
+          config: correct.toml
+          expected-url: ""
+          upload-sarif: "false"
+
       - name: The action failed when it should
         env:
           FLAWED: ${{ steps.flawed.outcome }} ${{ steps.flawed.outputs.exit-code }}
+          UNLOCKED: ${{ steps.unlocked.outcome }} ${{ steps.unlocked.outputs.exit-code }}
           UNUSABLE: ${{ steps.unusable.outcome }} ${{ steps.unusable.outputs.exit-code }}
           SARIF: ${{ steps.flawed.outputs.sarif-file }}
         run: |
           [ "$FLAWED" = "failure 1" ]
           [ "$UNUSABLE" = "failure 2" ]
+          [ "$UNLOCKED" = "failure 2" ]
           # The unusable run removes the SARIF of the run before it, so nothing stale is uploaded.
           [ -n "$SARIF" ] && [ ! -f "$SARIF" ]

@@ -20,15 +20,15 @@ def config_text(url: str) -> str:
     lines += [f'{name} = "{name.upper()}"' for name in demo.config(url).tokens]
     for check in demo.CHECKS:
         lines += ["", "[[check]]", _args(check.args)]
-        for key in ("kind", "tool", "allowed", "denied", "marker"):
+        for key in ("kind", "tool", "allowed", "denied", "marker", "refusal"):
             if value := getattr(check, key):
                 lines.append(f'{key} = "{value}"')
     for tool in demo.POLICY:
         lines += ["", "[[tool]]", f'name = "{tool.name}"', f"allow = {json.dumps(tool.allow)}"]
         if tool.marker:
-            lines += [_args(tool.args), f'marker = "{tool.marker}"']
+            lines += [_args(tool.args), f'marker = "{tool.marker}"', f'refusal = "{tool.refusal}"']
         else:
-            lines.append('untested = "the cross_user check covers it"')
+            lines.append(f'untested = "{tool.untested}"')
     return "\n".join(lines) + "\n"
 
 

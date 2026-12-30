@@ -28,6 +28,7 @@ args = { text = "hello" }
 allowed = "bob"
 denied = "alice"
 marker = "Note added"
+refusal = "needs the notes:write scope" # text only the refusal returns
 
 # One user must not be able to read another user's data.
 [[check]]
@@ -37,6 +38,7 @@ args = { note_id = "n1" }
 allowed = "alice"
 denied = "bob"
 marker = "Q3 budget"
+refusal = "No note"
 
 # No token, an altered one and an unsigned one must be rejected.
 [[check]]
@@ -52,6 +54,7 @@ name = "add_note"
 allow = ["bob"]
 args = { text = "hello" }
 marker = "Note added"
+refusal = "needs the notes:write scope"
 
 [[tool]]
 name = "read_note"

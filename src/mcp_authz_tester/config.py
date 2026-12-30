@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import hashlib
 import json
 import os
 import re
@@ -15,8 +16,9 @@ from urllib.parse import urlsplit
 KINDS = ("audience", "scope", "cross_user", "token")
 _TOP = {"url", "audience", "roles", "tokens", "check", "tool"}
 _CHECK = {"kind", "tool", "args", "allowed", "denied", "marker"}
+_REFUSAL_KINDS = ("scope", "cross_user")  # an audience or token check is refused by HTTP status
 _TOKEN_CHECK = {"kind", "tool", "args", "allowed", "expired", "marker"}
-_TOOL = {"name", "allow", "args", "marker"}
+_TOOL = {"name", "allow", "args", "marker", "refusal"}
 _UNTESTED_TOOL = {"name", "allow", "untested"}
 
 
@@ -33,6 +35,7 @@ class Check:
     marker: str  # text only a successful call returns
     args: dict[str, Any] = field(default_factory=dict)
     line: int = 1  # where its [[check]] is in the config file
+    refusal: str = ""  # text only an authorization error returns, if the config gives it
 
 
 @dataclass(frozen=True)
@@ -44,6 +47,8 @@ class Tool:
     marker: str | None  # None when the tool is listed but not called
     args: dict[str, Any] = field(default_factory=dict)
     line: int = 1
+    refusal: str = ""
+    untested: str = ""  # why it is not called
 
 
 @dataclass(frozen=True)
@@ -54,11 +59,13 @@ class Config:
     checks: tuple[Check, ...] = ()
     roles: tuple[str, ...] = ()  # token names the policy decides about
     tools: tuple[Tool, ...] = ()
+    sha256: str = ""  # of the config file
 
 
 def load(path: Path) -> Config:
     try:
-        source = path.read_text(encoding="utf-8")
+        content = path.read_bytes()
+        source = content.decode("utf-8")
         doc = tomllib.loads(source)
     except (OSError, ValueError, RecursionError) as e:  # bad UTF-8 and bad TOML are ValueErrors
         raise ConfigError(f"cannot read {path}: {e}") from None
@@ -74,6 +81,8 @@ def load(path: Path) -> Config:
     names = doc.get("tokens")
     if not isinstance(names, dict) or not names:
         raise ConfigError("[tokens] must map each token name to an environment variable")
+    if not all(name.isprintable() for name in names):
+        raise ConfigError("token names must not hold line breaks or control characters")
     tokens = {name: _token(name, variable) for name, variable in names.items()}
     entries, policy = _tables(doc, "check"), _tables(doc, "tool")
     if not entries and not policy:
@@ -98,7 +107,7 @@ def load(path: Path) -> Config:
         raise ConfigError(
             "an audience check needs a top-level audience: the aud this server expects"
         )
-    return Config(url, audience, tokens, checks, roles, tools)
+    return Config(url, audience, tokens, checks, roles, tools, hashlib.sha256(content).hexdigest())
 
 
 def _tables(doc: dict[str, Any], key: str) -> list[Any]:
@@ -123,7 +132,8 @@ def _check(entry: Any, where: str, tokens: dict[str, str], line: int) -> Check:
     kind = _text(entry, "kind", where)
     if kind not in KINDS:
         raise ConfigError(f"{where}: kind must be one of {', '.join(KINDS)}")
-    _only(entry, _TOKEN_CHECK if kind == "token" else _CHECK, where)
+    known = _TOKEN_CHECK if kind == "token" else _CHECK
+    _only(entry, known | ({"refusal"} if kind in _REFUSAL_KINDS else set()), where)
     tool, allowed = _text(entry, "tool", where), _text(entry, "allowed", where)
     if kind != "token":
         denied = _text(entry, "denied", where)
@@ -134,8 +144,8 @@ def _check(entry: Any, where: str, tokens: dict[str, str], line: int) -> Check:
         raise ConfigError(f"{where}: allowed, denied and expired must be names from [tokens]")
     if denied and tokens[allowed] == tokens[denied]:
         raise ConfigError(f"{where}: both names stand for the same token")
-    args, marker = _args_and_marker(entry, tool, where)
-    return Check(kind, tool, allowed, denied, marker, args, line)
+    args, marker, refusal = _call(entry, tool, where)
+    return Check(kind, tool, allowed, denied, marker, args, line, refusal)
 
 
 def _tool(entry: Any, where: str, roles: tuple[str, ...], line: int) -> Tool:
@@ -144,15 +154,14 @@ def _tool(entry: Any, where: str, roles: tuple[str, ...], line: int) -> Tool:
     _only(entry, _UNTESTED_TOOL if "untested" in entry else _TOOL, where)
     name, allow = _text(entry, "name", where), _names(entry, "allow", where, roles)
     if "untested" in entry:
-        _text(entry, "untested", where)  # the reason, for whoever reads the policy
-        return Tool(name, allow, None, {}, line)
+        return Tool(name, allow, None, {}, line, untested=_text(entry, "untested", where))
     if not allow:
         raise ConfigError(
             f"{where}: a call can only be tested if a role may make it. Otherwise give the "
             "reason in untested, without args and marker"
         )
-    args, marker = _args_and_marker(entry, name, where)
-    return Tool(name, allow, marker, args, line)
+    args, marker, refusal = _call(entry, name, where)
+    return Tool(name, allow, marker, args, line, refusal)
 
 
 def _names(table: dict[str, Any], key: str, where: str, known: Collection[str]) -> tuple[str, ...]:
@@ -165,20 +174,25 @@ def _names(table: dict[str, Any], key: str, where: str, known: Collection[str]) 
     return tuple(value)
 
 
-def _args_and_marker(entry: dict[str, Any], tool: str, where: str) -> tuple[dict[str, Any], str]:
+def _call(entry: dict[str, Any], tool: str, where: str) -> tuple[dict[str, Any], str, str]:
+    """The arguments of a call, and the texts that tell its success and its refusal."""
     args, marker = entry.get("args", {}), _text(entry, "marker", where)
+    refusal = _text(entry, "refusal", where) if "refusal" in entry else ""
     if not isinstance(args, dict):
         raise ConfigError(f"{where}: args must be a table")
-    # A refusal often repeats the arguments, which would read as a successful call.
+    # An error often repeats the arguments or the tool name, which would then prove something.
     try:
         sent = json.dumps(args, ensure_ascii=False, default=str)
     except RecursionError:
         raise ConfigError(f"{where}: args are nested too deeply") from None
-    if json.dumps(marker, ensure_ascii=False)[1:-1] in sent:
-        raise ConfigError(f"{where}: marker must not appear in args")
-    if marker in tool:
-        raise ConfigError(f"{where}: marker must not appear in the tool name")
-    return args, marker
+    for key, text in (("marker", marker), ("refusal", refusal)):
+        if text and json.dumps(text, ensure_ascii=False)[1:-1] in sent:
+            raise ConfigError(f"{where}: {key} must not appear in args")
+        if text and text in tool:
+            raise ConfigError(f"{where}: {key} must not appear in the tool name")
+    if refusal and (marker in refusal or refusal in marker):
+        raise ConfigError(f"{where}: marker and refusal must not hold each other")
+    return args, marker, refusal
 
 
 def _only(table: dict[str, Any], known: set[str], where: str) -> None:

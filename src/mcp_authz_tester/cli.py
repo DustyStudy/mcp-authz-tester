@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import logging
 import sys
@@ -12,6 +13,7 @@ from urllib.parse import urlsplit
 
 from mcp_authz_tester.checks import Result, Verdict, run
 from mcp_authz_tester.config import ConfigError, load
+from mcp_authz_tester.evidence import to_evidence, to_markdown
 from mcp_authz_tester.sarif import to_sarif
 
 
@@ -23,15 +25,35 @@ def report(results: list[Result]) -> int:
     return 1 if count[Verdict.FAIL] else 2 if count[Verdict.INCONCLUSIVE] else 0
 
 
+def _optional(value: str) -> Path | None:
+    return Path(value) if value else None  # an unset variable, such as GITHUB_STEP_SUMMARY
+
+
 def main() -> int:
     for stream in (sys.stdout, sys.stderr):  # a Windows pipe may not hold every character
         stream.reconfigure(errors="backslashreplace")
     parser = argparse.ArgumentParser(prog="mcp-authz-tester", description=__doc__)
     parser.add_argument("config", type=Path, help="TOML file naming the server, tokens and checks")
     parser.add_argument("--sarif", type=Path, metavar="FILE", help="also write SARIF 2.1.0")
+    parser.add_argument("--json", type=Path, metavar="FILE", help="also write the evidence report")
+    parser.add_argument(
+        "--summary", type=_optional, metavar="FILE", help="also write it as Markdown"
+    )
+    parser.add_argument("--deployment", default="", metavar="ID", help="ID to put in the report")
+    parser.add_argument(
+        "--expect-url", metavar="URL", help="send no token unless the config names this exact URL"
+    )
     options = parser.parse_args()
+    for old in (options.sarif, options.json, options.summary):
+        if old and old.is_file():  # or a run that stops early would leave the last run's report
+            with contextlib.suppress(OSError):  # writing it will fail too, and say so
+                old.unlink()
     try:
         config = load(options.config)
+        if options.expect_url is not None and config.url != options.expect_url:
+            raise ConfigError("url is not the expected one, so no token was sent")
+        if not options.deployment.isprintable():
+            raise ConfigError("the deployment ID must not hold line breaks or control characters")
     except ConfigError as e:
         print(f"config error: {e}", file=sys.stderr)
         return 2
@@ -42,14 +64,20 @@ def main() -> int:
     logging.disable(logging.CRITICAL)
     results = asyncio.run(run(config))
     code = report(results)
-    if options.sarif:
-        document = json.dumps(to_sarif(results, options.config), indent=2)
+    evidence = to_evidence(results, config, code, options.deployment)
+    written = True
+    for path, document in (
+        (options.sarif, json.dumps(to_sarif(results, options.config), indent=2)),
+        (options.json, json.dumps(evidence, indent=2)),
+        (options.summary, to_markdown(evidence)),
+    ):
         try:
-            options.sarif.write_text(document, encoding="utf-8")
+            if path:
+                path.write_text(document, encoding="utf-8")
         except OSError as e:
-            print(f"cannot write {options.sarif}: {e.strerror}", file=sys.stderr)
-            return code or 2
-    return code
+            print(f"cannot write {path}: {e.strerror}", file=sys.stderr)
+            written = False
+    return code if written else code or 2
 
 
 if __name__ == "__main__":

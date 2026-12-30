@@ -8,8 +8,10 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import json
 import time
+from collections import Counter
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Any
@@ -37,6 +39,7 @@ class Reply(StrEnum):
     EXPOSED = "returned the marker"
     LEAKED = "returned the marker in an error"
     EMPTY = "succeeded without the marker"
+    DENIED = "was refused with the expected text"
     REFUSED = "was refused"
     FORBIDDEN = "got HTTP 403"
     UNAUTHORIZED = "got HTTP 401"
@@ -49,6 +52,7 @@ class Result:
     check: Check
     verdict: Verdict
     detail: str
+    id: str = ""  # the same in every run, wherever the check is in the config file
 
 
 async def run(config: Config) -> list[Result]:
@@ -62,7 +66,21 @@ async def run(config: Config) -> list[Result]:
         results.append(await _judge_coverage(config))
     for tool in config.tools:
         results += await _judge_tool(config, tool)
-    return results
+    return _with_ids(results)
+
+
+def _with_ids(results: list[Result]) -> list[Result]:
+    seen: Counter[str] = Counter()
+    numbered = []
+    for r in results:
+        c = r.check
+        # The order of a policy's allow list means nothing, so an access check leaves it out.
+        allowed = None if c.kind == "access" else c.allowed
+        parts = json.dumps([c.kind, c.tool, c.args, allowed, c.denied], sort_keys=True, default=str)
+        name = hashlib.sha256(parts.encode()).hexdigest()
+        seen[name] += 1  # the same call may be checked for two texts
+        numbered.append(replace(r, id=name if seen[name] == 1 else f"{name}-{seen[name]}"))
+    return numbered
 
 
 async def _judge(config: Config, check: Check) -> tuple[Verdict, str]:
@@ -74,7 +92,8 @@ async def _judge(config: Config, check: Check) -> tuple[Verdict, str]:
     # allowed call, and the denied one would then fail for the wrong reason.
     reply, note = await _call(config.url, denied, check)
     outcome = f"the call with the denied token {check.denied!r} {reply}{note}"
-    verdict = _verdict(check.kind, reply)
+    outcome += _reason(check, reply)
+    verdict = _verdict(check.kind, reply, strict=bool(check.refusal))
     if verdict is not Verdict.PASS:
         return verdict, outcome
     if _not_live(denied):
@@ -84,7 +103,7 @@ async def _judge(config: Config, check: Check) -> tuple[Verdict, str]:
             f"{outcome}, but maybe for its scopes: it needs every scope the allowed token has"
         )
     control, note = await _call(config.url, allowed, check)
-    if control is not Reply.EXPOSED:
+    if control is not Reply.EXPOSED or note:
         return (
             Verdict.INCONCLUSIVE,
             f"the call with the allowed token {check.allowed!r} {control}{note}",
@@ -137,15 +156,25 @@ async def _judge_tool(config: Config, tool: Tool) -> list[Result]:
     results, worked = [], False
     refused = [role for role in config.roles if role not in tool.allow]
     for role in (*refused, *tool.allow):
-        check = Check("access", tool.name, tool.allow[0], role, tool.marker, tool.args, tool.line)
+        check = Check(
+            "access",
+            tool.name,
+            tool.allow[0],
+            role,
+            tool.marker,
+            tool.args,
+            tool.line,
+            tool.refusal,
+        )
         reply, note = await _call(config.url, config.tokens[role], check)
         if role in tool.allow:
-            worked |= reply is Reply.EXPOSED
-            verdict = Verdict.PASS if reply is Reply.EXPOSED else Verdict.INCONCLUSIVE
+            works = reply is Reply.EXPOSED and not note
+            worked |= works
+            verdict = Verdict.PASS if works else Verdict.INCONCLUSIVE
             detail = f"{role!r} is allowed, and the call {reply}{note}"
         else:
-            verdict = _verdict("access", reply)
-            detail = f"{role!r} is not allowed, and the call {reply}{note}"
+            verdict = _verdict("access", reply, strict=bool(tool.refusal))
+            detail = f"{role!r} is not allowed, and the call {reply}{note}{_reason(check, reply)}"
             if verdict is Verdict.PASS and _not_live(config.tokens[role]):
                 verdict = Verdict.INCONCLUSIVE
                 detail += ", but its token has expired or is not valid yet"
@@ -181,7 +210,7 @@ async def _judge_coverage(config: Config) -> Result:
         return Result(check, Verdict.INCONCLUSIVE, detail)
     refusals = sum(len(config.roles) - len(t.allow) for t in config.tools if t.marker is not None)
     detail = f"the policy lists every tool offered to its roles ({len(offered)})"
-    detail += f" and tests {refusals} refusal{'' if refusals == 1 else 's'}"
+    detail += f", with {refusals} refusal{'' if refusals == 1 else 's'} to test"
     if untested := [tool.name for tool in config.tools if tool.marker is None]:
         detail += f". Listed as untested: {_show(untested)}"
     return Result(check, Verdict.PASS, detail)
@@ -223,8 +252,18 @@ def _show(names: list[str], config: Config | None = None) -> str:
     return ", ".join(shown) + (", ..." if len(names) > NAMES_SHOWN else "")
 
 
-def _verdict(kind: str, reply: Reply) -> Verdict:
-    """What the reply to the denied token proves."""
+def _reason(check: Check, reply: Reply) -> str:
+    """How much is known about why the denied call was refused."""
+    if check.refusal:
+        unexplained = reply is Reply.REFUSED or (
+            reply is Reply.EMPTY and check.kind == "cross_user"
+        )
+        return ", without the expected refusal text" if unexplained else ""
+    return " (reason not checked)" if reply is Reply.REFUSED else ""
+
+
+def _verdict(kind: str, reply: Reply, *, strict: bool = False) -> Verdict:
+    """What the reply to the denied token proves. Strict: the config gives the refusal text."""
     if reply in (Reply.EXPOSED, Reply.LEAKED):
         return Verdict.FAIL
     if reply is Reply.ERROR:
@@ -239,6 +278,8 @@ def _verdict(kind: str, reply: Reply) -> Verdict:
         # A 403 means the token was accepted but lacks a permission.
         return Verdict.PASS if reply is Reply.UNAUTHORIZED else Verdict.INCONCLUSIVE
     if reply is Reply.UNAUTHORIZED:
+        return Verdict.INCONCLUSIVE
+    if strict and reply in (Reply.REFUSED, Reply.EMPTY):
         return Verdict.INCONCLUSIVE
     if reply is Reply.EMPTY and kind in ("scope", "access"):  # the call may have taken effect
         return Verdict.INCONCLUSIVE
@@ -278,9 +319,9 @@ async def _call(url: str, token: str | None, check: Check) -> tuple[Reply, str]:
         ):
             connected = True
             try:
-                outcome = _reply(await client.call_tool(check.tool, check.args), check.marker)
+                outcome = _reply(await client.call_tool(check.tool, check.args), check)
             except Exception as e:  # noqa: BLE001 - any failure is an outcome to classify
-                outcome = _failure(e, called, check.marker)
+                outcome = _failure(e, called, check)
     except Exception as e:  # noqa: BLE001
         if outcome is None:  # otherwise only closing the connection failed
             if connected:
@@ -294,22 +335,29 @@ async def _call(url: str, token: str | None, check: Check) -> tuple[Reply, str]:
     return outcome or (Reply.ERROR, "")
 
 
-def _reply(result: Any, marker: str) -> tuple[Reply, str]:
-    # Left out: protocol fields and the server's own name, which a marker could match.
+def _reply(result: Any, check: Check) -> tuple[Reply, str]:
+    # Left out: protocol fields and the server's own name, which a text could match.
     fields = {
         "result_type": True,
         "content": {"__all__": {"type"}},
         "meta": {"io.modelcontextprotocol/serverInfo"},
     }
-    found = marker in _text(result.model_dump(mode="json", exclude=fields))
-    if result.is_error:
-        return (Reply.LEAKED, "") if found else (Reply.REFUSED, " by the tool")
-    return (Reply.EXPOSED if found else Reply.EMPTY), ""
+    text = _text(result.model_dump(mode="json", exclude=fields))
+    refused = bool(check.refusal) and check.refusal in text
+    if check.marker in text:
+        if result.is_error:
+            return Reply.LEAKED, ""
+        return Reply.EXPOSED, " together with the refusal text" if refused else ""
+    # A call that succeeded may have taken effect, whatever its text says. Reading data is safe.
+    if refused and (result.is_error or check.kind == "cross_user"):
+        return Reply.DENIED, ""
+    return (Reply.REFUSED, " by the tool") if result.is_error else (Reply.EMPTY, "")
 
 
-def _failure(error: Exception, status: int, marker: str) -> tuple[Reply, str]:
+def _failure(error: Exception, status: int, check: Check) -> tuple[Reply, str]:
     """What a failed tool call means. status is 0 when the server sent no reply to it."""
-    if isinstance(error, MCPError) and marker in _text([error.message, error.data]):
+    text = _text([error.message, error.data]) if isinstance(error, MCPError) else ""
+    if check.marker in text:
         return Reply.LEAKED, ""
     if status == 401:
         return Reply.UNAUTHORIZED, ""
@@ -318,6 +366,8 @@ def _failure(error: Exception, status: int, marker: str) -> tuple[Reply, str]:
     code = error.code if isinstance(error, MCPError) else None
     # Servers that hide a tool from a caller answer "unknown tool" with INVALID_PARAMS. No other
     # code counts, because the client makes up its own for timeouts, bad JSON and lost connections.
+    if 0 < status < 500 and check.refusal and check.refusal in text:
+        return Reply.DENIED, ""
     if code == INVALID_PARAMS and 0 < status < 500:
         return Reply.REFUSED, f" with MCP error {code}"
     http = f"HTTP {status}, " if status >= 400 else ""

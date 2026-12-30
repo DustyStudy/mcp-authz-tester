@@ -341,3 +341,52 @@ def test_policy_calls_refused_roles_first_and_needs_one_working_call():
     results = [r for r in run(answer, tools=(tool,)) if r.check.kind == "access"]
     assert seen == ["bad", "good"]
     assert [r.verdict for r in results] == [Verdict.INCONCLUSIVE] * 2
+
+
+UNKNOWN = {"error": {"code": -32602, "message": "x", "data": {"why": ["not allowed"]}}}
+
+
+@pytest.mark.parametrize("kind", ["scope", "cross_user", "access"])
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        (text("You are not allowed to", is_error=True), Verdict.PASS),
+        (UNKNOWN, Verdict.PASS),
+        ({"error": {"code": -32003, "message": "not allowed"}}, Verdict.PASS),
+        ({"error": {"code": -32003, "message": "busy"}}, Verdict.INCONCLUSIVE),
+        ((403, {}, b""), Verdict.PASS),
+        (text("KeyError: 'fixture'", is_error=True), Verdict.INCONCLUSIVE),
+        (text("nothing found"), Verdict.INCONCLUSIVE),
+        (HIDDEN, Verdict.INCONCLUSIVE),
+        (text("not allowed: SECRET", is_error=True), Verdict.FAIL),
+        (text("not allowed: SECRET"), Verdict.FAIL),
+    ],
+)
+def test_only_the_expected_refusal_counts(kind, reply, expected):
+    if kind == "access":
+        tool = Tool("approve", ("good",), "SECRET", refusal="not allowed")
+        result = next(r for r in run(denied_call(reply), tools=(tool,)) if r.check.denied == "bad")
+    else:
+        check = Check(kind, "approve", "good", "bad", "SECRET", refusal="not allowed")
+        [result] = run(denied_call(reply), (check,))
+    assert result.verdict is expected
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected"), [("scope", Verdict.INCONCLUSIVE), ("cross_user", Verdict.PASS)]
+)
+def test_refusal_text_in_a_successful_reply_counts_only_for_reading(kind, expected):
+    check = Check(kind, "approve", "good", "bad", "SECRET", refusal="not allowed")
+    done = text("Approved. You are not allowed to undo this.")
+    assert run(denied_call(done), (check,))[0].verdict is expected
+
+
+def test_refusal_text_that_success_also_returns_proves_nothing():
+    def answer(method, denied):
+        reply = text("welcome", is_error=True) if denied else text("welcome, SECRET")
+        return reply if method == "tools/call" else None
+
+    check = Check("scope", "approve", "good", "bad", "SECRET", refusal="welcome")
+    tool = Tool("approve", ("good",), "SECRET", refusal="welcome")
+    results = [r for r in run(answer, (check,), (tool,)) if r.check.kind != "coverage"]
+    assert [r.verdict for r in results] == [Verdict.INCONCLUSIVE] * 3

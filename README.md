@@ -8,7 +8,7 @@
 
 Signing users in is only half of MCP security. The server must also reject tokens issued for other services, enforce scopes on each tool, and keep one user out of another's data. This command-line tool makes those calls against your running server with your own test tokens and tells you which ones got through. It is for teams that run an MCP server behind OAuth.
 
-[Quick start](#quick-start) · [Test your server](#test-your-server) · [Access policy](#access-policy) · [Results](#results) · [GitHub Action](#github-action) · [Tested with](#tested-with) · [Limits](#limits)
+[Quick start](#quick-start) · [Test your server](#test-your-server) · [Access policy](#access-policy) · [Results](#results) · [Evidence](#evidence) · [GitHub Action](#github-action) · [Tested with](#tested-with) · [Limits](#limits)
 
 ## Quick start
 
@@ -26,13 +26,13 @@ It tests a correct server, then the same server with five planted flaws:
 ```text
 Correct server
 PASS          audience    read_note: the call with the denied token 'alice_billing' got HTTP 401
-PASS          scope       add_note: the call with the denied token 'alice' was refused by the tool
-PASS          cross_user  read_note: the call with the denied token 'bob' was refused by the tool
+PASS          scope       add_note: the call with the denied token 'alice' was refused with the expected text
+PASS          cross_user  read_note: the call with the denied token 'bob' was refused with the expected text
 PASS          token       read_note: the call with no token got HTTP 401
 PASS          token       read_note: the call with an altered token got HTTP 401
 PASS          token       read_note: the call with an unsigned token (alg none) got HTTP 401
-PASS          coverage    tools/list: the policy lists every tool offered to its roles (2) and tests 1 refusal. Listed as untested: 'read_note'
-PASS          access      add_note: 'alice' is not allowed, and the call was refused by the tool
+PASS          coverage    tools/list: the policy lists every tool offered to its roles (2), with 1 refusal to test. Listed as untested: 'read_note'
+PASS          access      add_note: 'alice' is not allowed, and the call was refused with the expected text
 PASS          access      add_note: 'bob' is allowed, and the call returned the marker
 9 pass, 0 fail, 0 inconclusive
 
@@ -68,7 +68,7 @@ Each `audience`, `scope` and `cross_user` check makes the same tool call twice: 
 > The tool makes real tool calls. Test only servers you are authorized to test, use test accounts, and pick calls that are safe to run twice.
 
 1. Copy [`examples/authz.toml`](examples/authz.toml) and set your server's URL, tools and arguments.
-2. Get the test tokens from your identity provider and put them in the environment variables the file names. Tokens never go in the file, and the tool never prints their values. From the server's replies it prints only status codes, MCP error codes and the names of tools your policy doesn't list.
+2. Get the test tokens from your identity provider and put them in the environment variables the file names. Tokens never go in the file, and the tool never prints their values. From the server's replies it reports only status codes, MCP error codes and the names of tools your policy doesn't list.
 3. Run it:
 
 ```bash
@@ -76,6 +76,8 @@ mcp-authz-tester authz.toml
 ```
 
 `marker` is a piece of text that only a successful call returns, such as a phrase from the test user's note. It must not appear in the tool name or the arguments, because refusals often repeat them.
+
+`refusal` is a piece of text that only an authorization error returns, such as `"needs the notes:write scope"`. It is optional for `scope` and `cross_user` checks and `[[tool]]` entries, and worth setting: without it, any tool error counts as a refusal, also one from a broken test record. With it, only an error with that text or an HTTP 403 does.
 
 For the `audience` check, the denied token needs a different `aud` and every scope the allowed token has. Otherwise the server could be refusing it for its scopes.
 
@@ -93,6 +95,7 @@ name = "add_note"
 allow = ["bob"]
 args = { text = "hello" }       # a call every allowed role can make, and that is safe to repeat
 marker = "Note added"
+refusal = "needs the notes:write scope"
 
 [[tool]]
 name = "delete_all_notes"
@@ -101,6 +104,8 @@ untested = "destructive"        # listed, but never called
 ```
 
 `coverage` fails when the server offers any role a tool that has no `[[tool]]` entry, so a new tool can't ship until someone decides who may call it. Tools marked `untested` are named in the output, because nothing proves who can call them.
+
+`--summary FILE` writes a Markdown report that shows each tool and role, with the ones that weren't tested. See [Evidence](#evidence).
 
 ## Results
 
@@ -115,8 +120,20 @@ These replies count as a refusal:
 - `audience`: only HTTP 401. A 403 says the token was accepted but lacks a permission.
 - `token`: HTTP 401 or 403, a tool error or MCP error `-32602`.
 - `scope`, `access` and `cross_user`: a tool error, HTTP 403 or MCP error `-32602`, in reply to the tool call. Other MCP error codes can also mean an outage, so they give `INCONCLUSIVE`.
+- With `refusal` set: only an error that holds that text, with any MCP error code, or HTTP 403. For `cross_user`, a normal result with the text counts too, because "not found" is often one. Without it, the output says `reason not checked` after a tool error.
 
 The exit code is 0 when every check passes, 1 when any fails, and 2 when any is inconclusive or the config is unusable, so a CI job never goes green on a check that didn't run.
+
+## Evidence
+
+`--json FILE` writes a report to keep with each release. It answers what was tested, against which deployment, and what earned each `PASS`:
+
+- the server, the `--deployment` ID you give, and the SHA-256 of the config file
+- a verdict, a reason and a stable ID for every check
+- for each tool in the policy, whether each role may call it, and the verdict, or `NOT_TESTED`
+- how many permissions got a `PASS` or `FAIL`; an inconclusive one doesn't count as tested
+
+It holds no tokens, markers, arguments or response text. It isn't signed, so store it where only your pipeline can write.
 
 ## GitHub Action
 
@@ -132,6 +149,8 @@ steps:
   - uses: DustyStudy/mcp-authz-tester@<commit SHA>
     with:
       config: authz.toml
+      expected-url: ${{ vars.MCP_URL }}
+      deployment: ${{ github.sha }} # what your pipeline deployed
     env: # the variables that [tokens] in your config names
       ALICE_TOKEN: ${{ secrets.ALICE_TOKEN }}
       BOB_TOKEN: ${{ secrets.BOB_TOKEN }}
@@ -141,9 +160,11 @@ steps:
 - Alerts need a public repository or GitHub Advanced Security. Without either, set `upload-sarif: "false"`: the job still fails, and the log shows the results.
 - An alert closes when its check passes again. An `INCONCLUSIVE` result, such as an outage, keeps it open.
 - The upload step may warn about an "inconsistent fingerprint value". It is harmless: the tester sets its own fingerprints, so that each alert keeps following the same check.
-- The config decides which variables are sent to which server, so anyone who can edit it can take the tokens. Run the Action on pushes to a protected branch or on deployments, not on pull requests, and never with `pull_request_target` on a pull request's code.
+- The job summary shows each tool and role. The `report-file` output is the path of the [evidence report](#evidence), to upload as an artifact. Give that step `if: always()`, so that failures are kept too.
+- `expected-url` stops the run before any token is sent, unless the config names exactly that URL. Keep `MCP_URL` and the tokens in a [GitHub environment](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments) that only your protected branch can use.
+- Without `expected-url`, the config alone decides which variables are sent to which server, so anyone who can edit it can take the tokens. With it, someone who can edit the workflow file still can. Run the Action on pushes to a protected branch or on deployments, not on pull requests, and never with `pull_request_target` on a pull request's code.
 
-[`action.yml`](action.yml) lists every input and output. Other CI systems can run `mcp-authz-tester authz.toml --sarif results.sarif`.
+[`action.yml`](action.yml) lists every input and output. Other CI systems can run `mcp-authz-tester authz.toml --sarif results.sarif --json evidence.json --expect-url "$MCP_URL"`.
 
 ## Tested with
 
@@ -173,8 +194,8 @@ The lab uses throwaway passwords and listens on loopback only.
 - It tests the calls you list. `coverage` sees only the tools the server lists for your roles, so a tool that is hidden from all of them but still callable goes unnoticed.
 - It supports MCP over Streamable HTTP, not stdio.
 - `audience` needs JWT access tokens, because it compares their issuer, audience and scopes. Opaque tokens give `INCONCLUSIVE`. It can't verify signatures, so use a denied token that works at its own service. Roles and custom permission claims are not compared.
-- A tool that fails for another reason, only for the denied user, looks the same as a refusal. So does an expired opaque token if the server accepts it at first and rejects it inside the tool.
-- `cross_user` passes when the denied call succeeds without the marker, because that is how a search hides another user's data. Pick a marker that is in the data itself.
+- Without `refusal`, a tool that fails for another reason, only for the denied user, looks the same as a refusal. So does an expired opaque token if the server accepts it at first and rejects it inside the tool.
+- Without `refusal`, `cross_user` passes when the denied call succeeds without the marker, because that is how a search hides another user's data. Pick a marker that is in the data itself.
 - It looks for the marker in the tool's result or MCP error, not in log messages or in the body of an HTTP error.
 - It doesn't check whether your server forwards the user's token to other services. That can't be seen from outside.
 
