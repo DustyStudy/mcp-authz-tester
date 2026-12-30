@@ -1,0 +1,24 @@
+# trimrag's quickstart config, pointed at the lab's Keycloak.
+listen: ":8000"
+oidc:
+  issuer: http://localhost:18080/realms/lab
+  jwks_url: http://keycloak:8080/realms/lab/protocol/openid-connect/certs
+  audience: mcp-lab
+  principal_claims: [realm_access.roles]
+public_principal: all
+uploaders: [engineering, finance]
+approvers: [kb-admin]
+qdrant:
+  url: http://qdrant:6333
+  api_key: lab-only
+  collection: trimrag
+  layout: shared
+embedding:
+  url: http://embeddings:8080/v1
+  model: constant
+cache_dir: /cache
+sources:
+  - name: docs
+    type: dir
+    path: /docs
+    principals_from_top_dir: true

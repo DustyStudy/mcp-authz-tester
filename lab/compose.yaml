@@ -1,0 +1,64 @@
+# Local lab: Keycloak and three open-source MCP servers. Demo passwords, loopback ports only.
+name: mcp-authz-lab
+services:
+  keycloak:
+    image: quay.io/keycloak/keycloak:26.8.4@sha256:d6fa62cdbf02f731d58ecc23d26dc90d3696a7bd839d6452189ad19b454bb165
+    command: ["start-dev", "--import-realm"]
+    environment:
+      KC_BOOTSTRAP_ADMIN_USERNAME: admin
+      KC_BOOTSTRAP_ADMIN_PASSWORD: admin
+      KC_HOSTNAME: http://localhost:18080
+      KC_HOSTNAME_BACKCHANNEL_DYNAMIC: "true"
+      KC_HEALTH_ENABLED: "true"
+    volumes: ["./realm.json:/opt/keycloak/data/import/realm.json:ro"]
+    ports: ["127.0.0.1:18080:8080"]
+    healthcheck:
+      test: ["CMD-SHELL", "exec 3<>/dev/tcp/127.0.0.1/9000 && printf 'GET /health/ready HTTP/1.0\\r\\n\\r\\n' >&3 && grep -q UP <&3"]
+      interval: 3s
+      retries: 60
+
+  # FastMCP's Keycloak provider with the settings of its own example, which leaves audience unset.
+  fastmcp-default: &fastmcp
+    build: ./fastmcp
+    environment: {AUDIENCE: ""}
+    ports: ["127.0.0.1:18001:8000"]
+    depends_on: {keycloak: {condition: service_healthy}}
+
+  fastmcp-audience:
+    <<: *fastmcp
+    environment: {AUDIENCE: mcp-lab}
+    ports: ["127.0.0.1:18002:8000"]
+
+  mcp-toolkit:
+    build: https://github.com/themonk-dev/mcp-toolkit.git#70a51e1a94bf85c995908cb96b8d2e0df66ee4e4
+    environment:
+      SERVER: '{"host":"0.0.0.0","port":3000}'
+      AUTH: '{"strategy":"jwt"}'
+      AUTH_KEYS: '{"jwt":{"jwksUrl":"http://keycloak:8080/realms/lab/protocol/openid-connect/certs","issuer":"http://localhost:18080/realms/lab","audience":"mcp-lab"}}'
+      POLICY: '{"content":"version: 1\nmode: enforce\ntools:\n  - name: echo\n    allow_groups: [finance]\n  - name: whoami\n    allow_groups: [\"*\"]\n"}'
+    ports: ["127.0.0.1:18003:3000"]
+    depends_on: {keycloak: {condition: service_healthy}}
+
+  qdrant:
+    image: qdrant/qdrant:v1.19.2@sha256:b7b0444c4c351c970b98e90a6f89c2ee4287c65b44e52b4cb503fa5b2aa927ad
+    environment: {QDRANT__SERVICE__API_KEY: lab-only}
+
+  embeddings: # same vector for every text, so ranking never hides a document the filter should
+    image: python:3.12-slim@sha256:df5f432ededef71dda688441d1e57f631b2427541ac6cce5cf65da41745d3f76
+    command: ["python", "/app/server.py"]
+    volumes: ["./embeddings/server.py:/app/server.py:ro"]
+
+  trimrag: &trimrag
+    image: ghcr.io/kouzi99/trimrag@sha256:2f4257e0d5947285cedc417e0f8f4f80453464d30fbb8a11514ddc788be50638
+    volumes: ["./trimrag.yaml:/etc/trimrag/trimrag.yaml:ro", "./docs:/docs:ro"]
+    ports: ["127.0.0.1:18004:8000"]
+    restart: on-failure
+    depends_on:
+      keycloak: {condition: service_healthy}
+      qdrant: {condition: service_started}
+      embeddings: {condition: service_started}
+
+  trimrag-ingest:
+    <<: *trimrag
+    command: ["ingest", "-c", "/etc/trimrag/trimrag.yaml", "-every", "1m"]
+    ports: []

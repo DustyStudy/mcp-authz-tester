@@ -1,9 +1,11 @@
+import asyncio
+
 import pytest
 from mcp import MCPError
 
-from mcp_authz_tester import cli
+from mcp_authz_tester import checks, cli
 from mcp_authz_tester.checks import Reply, Result, Verdict, _failure, _verdict
-from mcp_authz_tester.config import Check, ConfigError, load
+from mcp_authz_tester.config import Check, Config, ConfigError, load
 
 P, F, I = Verdict.PASS, Verdict.FAIL, Verdict.INCONCLUSIVE  # noqa: E741
 
@@ -99,3 +101,15 @@ def test_bad_config_is_refused(write, old, new, message):
     with pytest.raises(ConfigError, match=message) as e:
         load(write(GOOD.replace(old, new)))
     assert "pasted-secret-value" not in str(e.value)
+
+
+def test_one_time_action_is_not_used_up_by_the_allowed_call(monkeypatch):
+    """A server with no scope check, and a tool that works once: the denied call gets through."""
+    replies = iter([Reply.EXPOSED, Reply.REFUSED])
+
+    async def call(*_):
+        return next(replies), ""
+
+    monkeypatch.setattr(checks, "_call", call)
+    config = Config("", None, {"a": "1", "b": "2"}, (Check("scope", "approve", "a", "b", "m"),))
+    assert [r.verdict for r in asyncio.run(checks.run(config))] == [F]
