@@ -84,7 +84,7 @@ def token(cognito, pool: str, client: str, user: str) -> str:
 
 
 def main() -> int:
-    # Before the sign-in: boto3's debug log holds passwords, and the MCP client's can repeat a token.
+    # Before the sign-in: boto3's debug log holds passwords, and the MCP client's may hold a token.
     logging.disable(logging.CRITICAL)
     raw = subprocess.run(  # noqa: S603
         ["terraform", "output", "-json"],  # noqa: S607

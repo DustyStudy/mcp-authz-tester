@@ -8,7 +8,7 @@ Creates a small Amazon Bedrock AgentCore gateway with rules about call order, te
 | No deletion before the approval | a call while the approval is running | blocked both times |
 | The same for archiving, with a planted mistake in the policy | a call while the approval is running | blocked, then `FAIL` |
 
-It needs Terraform 1.10 or newer, AWS credentials that can create the resources in `main.tf`, the tester (`pip install .`) and `boto3`. One run makes 15 tool calls. AWS charges for [gateway calls and policy checks](https://aws.amazon.com/bedrock/agentcore/pricing/), plus normal Lambda, Cognito and CloudWatch Logs usage. All names start with `mcp-authz-lab` or `mcp_authz_lab`, so an account and region can hold one lab at a time. Destroy it when you are done, also after an apply that failed partway.
+It needs Terraform 1.10 or newer, AWS credentials that can create the resources in `main.tf`, the tester (`pip install .`) and `boto3`. One run makes 15 tool calls. AWS charges for [gateway calls and policy checks](https://aws.amazon.com/bedrock/agentcore/pricing/), plus normal Lambda, Cognito and CloudWatch Logs usage. All names start with `mcp-authz-lab` or `mcp_authz_lab`, so an account can hold one lab at a time. Destroy it when you are done, also after an apply that failed partway.
 
 ```bash
 cd lab/agentcore
