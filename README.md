@@ -285,7 +285,7 @@ The lab uses throwaway passwords and listens on loopback only.
 ## Limits
 
 - It tests the calls you list. `coverage` sees only the tools the server lists for your roles, so a tool that is hidden from all of them but still callable goes unnoticed.
-- `sequence` tests only the order you write down. It can't tell why data would leave, and it doesn't try other tools that could do the same. It has not been run against a live AgentCore gateway.
+- `sequence` tests only the order you write down. It can't tell why data would leave, and it doesn't try other tools that could do the same. On a live AgentCore gateway it was run with three rules and one Lambda target (30 December 2026, [lab/agentcore](lab/agentcore/README.md)).
 - It supports MCP over Streamable HTTP, not stdio.
 - It never follows a redirect, so that a token goes only to the URL in the config. If a check reports HTTP 307 or 308, use the final URL. Proxy variables such as `HTTPS_PROXY` apply to `https` URLs only.
 - `audience` needs JWT access tokens, because it compares their issuer, audience and scopes. Opaque tokens give `INCONCLUSIVE`. It can't verify signatures, so use a denied token that works at its own service. Roles and custom permission claims are not compared.
