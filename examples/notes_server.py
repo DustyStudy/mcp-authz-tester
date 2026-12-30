@@ -25,14 +25,14 @@ from pydantic import AnyHttpUrl
 FLAWS = ("audience", "scope", "cross_user")
 ISSUER = "https://issuer.example.com"
 AUDIENCE = "notes-api"
-KEY = ec.generate_private_key(ec.SECP256R1())  # new for every run
+KEY = ec.generate_private_key(ec.SECP384R1())  # new for every run
 NOTES = {"n1": ("alice", "Q3 budget draft"), "n2": ("bob", "Oncall handover")}
 
 
 def mint(user: str, scope: str, audience: str = AUDIENCE, ttl: int = 300) -> str:
     """A token as the issuer would sign it."""
     claims = {"iss": ISSUER, "sub": user, "aud": audience, "scope": scope}
-    return jwt.encode({**claims, "exp": int(time.time()) + ttl}, KEY, algorithm="ES256")
+    return jwt.encode({**claims, "exp": int(time.time()) + ttl}, KEY, algorithm="ES384")
 
 
 class Verifier(TokenVerifier):
@@ -44,7 +44,7 @@ class Verifier(TokenVerifier):
             claims = jwt.decode(
                 token,
                 KEY.public_key(),
-                algorithms=["ES256"],
+                algorithms=["ES384"],
                 audience=AUDIENCE,
                 issuer=ISSUER,
                 options={"verify_aud": self.check_audience, "require": ["exp", "sub"]},

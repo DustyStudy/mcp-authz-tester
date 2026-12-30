@@ -144,6 +144,8 @@ def _text(result: Any) -> str:
 def _claims(token: str) -> dict[str, Any] | None:
     """The claims of a JWT, unverified: they only describe the operator's own test tokens."""
     try:
+        # Nothing is granted on these claims, and the tester has no key to verify them with.
+        # nosemgrep: python.jwt.security.unverified-jwt-decode.unverified-jwt-decode
         return jwt.decode(token, options={"verify_signature": False})
     except jwt.InvalidTokenError:
         return None
