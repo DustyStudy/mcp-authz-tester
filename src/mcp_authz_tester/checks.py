@@ -234,6 +234,7 @@ async def _judge_sequence(config: Config, sequence: Sequence) -> list[Result]:
     """Make the call without the steps, then with them. One must work, the other be refused."""
     check, token = sequence.check, config.tokens[sequence.check.allowed]
     alone, header = replace(check, steps=()), config.session_header
+    others: list[Result] = []
     old: list[str] = []  # MCP session IDs of the call after the steps, and of the one after that
     new: list[str] = []
     names = ", ".join(ascii(step.tool) for step in check.steps)
@@ -253,13 +254,25 @@ async def _judge_sequence(config: Config, sequence: Sequence) -> list[Result]:
     if sequence.rule == "only_after":
         way = f"before {ascii(check.steps[-1].tool)} answered"
         refused = _verdict(check.kind, first[0], strict=True) is Verdict.PASS
-        early = None
+        early = reused = None
         if sequence.bypass and refused:
             early = await _call(config.url, token, check, header, early=True)
+        if sequence.other_args is not None:
+            other = replace(check, args=sequence.other_args)
+            if refused:  # before the call that must work, which may use up what the steps allow
+                reused = await _call(config.url, token, other, header)
         then = await _call(config.url, token, check, header)
         results = [judge(before, first, after, then)]
         if early:
             results.append(judge(way, early, after, then))
+        if sequence.other_args is not None:
+            when = f"with other arguments {after}"
+            if reused:
+                result = judge(when, reused, after, then)
+            else:
+                detail = f"the call {when} was not tried, because the rule itself was not shown"
+                result = Result(check, Verdict.INCONCLUSIVE, f"{detail} to work")
+            others = [replace(result, check=replace(other, denied=when))]
     else:
         way = f"in a new session after {names}"
         if first == WORKS:  # again, or a tool that works only once would look like this rule
@@ -282,7 +295,7 @@ async def _judge_sequence(config: Config, sequence: Sequence) -> list[Result]:
     if sequence.bypass and len(results) == 1:
         detail = f"the call {way} was not tried, because the rule itself was not shown to work"
         results.append(Result(replace(check, denied=way), Verdict.INCONCLUSIVE, detail))
-    return results
+    return results + others
 
 
 async def _judge_tool(config: Config, tool: Tool) -> list[Result]:

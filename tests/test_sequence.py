@@ -62,7 +62,7 @@ async def slowly(result):
     return result() if callable(result) else result
 
 
-@pytest.mark.parametrize(("weak", "expected"), [(False, [P, P, P, P]), (True, [P, F, P, F])])
+@pytest.mark.parametrize(("weak", "expected"), [(False, [P] * 5), (True, [P, F, P, F, F])])
 def test_demo_policies(weak, expected):
     with order_server.serve(weak) as url:
         got = asyncio.run(checks.run(order_demo.config(url)))
@@ -253,6 +253,63 @@ def test_calls_that_ran_one_after_another_do_not_fail(monkeypatch):
     assert race(0.35, (0.2, checks.Reply.EXPOSED)) is checks.Reply.ERROR
 
 
+OTHER = {"item": "y"}
+
+
+def reuse(answer):
+    """answer(tool, item, items approved so far). Gives the verdicts, details and calls made."""
+    calls, approved = [], []
+    server = MCPServer("x", log_level="CRITICAL")
+
+    @server.tool()
+    def prepare(item: str) -> str:
+        approved.append(item)
+        calls.append(("prepare", item))
+        return "Prepared"
+
+    @server.tool()
+    def act(item: str) -> str:
+        calls.append(("act", item))
+        return answer(item, approved)
+
+    with run_app(lambda _url: server.streamable_http_app()) as url:
+        rule = Sequence("only_after", ACT, other_args=OTHER)
+        config = Config(url, None, {"a": "t"}, sequences=(rule,))
+        return asyncio.run(checks.run(config)), calls
+
+
+def once(item, approved):
+    """Each approval is good for one call."""
+    if item not in approved:
+        refuse()
+    approved.remove(item)
+    return "Acted"
+
+
+@pytest.mark.parametrize(
+    ("answer", "verdicts"),
+    [
+        (lambda item, approved: "Acted" if item in approved else refuse(), [P, P]),
+        (once, [P, P]),
+        (lambda _, approved: "Acted" if approved else refuse(), [P, F]),  # any approval will do
+        (lambda *_: "Acted", [F, I]),  # no rule, so nothing is known about reusing it
+        (lambda *_: refuse(), [I, I]),
+        # Not about the approval, or not clearly refused.
+        (lambda item, ok: "Acted" if item in ok else refuse("gone" if ok else NO), [P, I]),
+        (lambda item, ok: "Acted" if item in ok else ("Done" if ok else refuse()), [P, I]),
+    ],
+)
+def test_approval_must_not_allow_another_call(answer, verdicts):
+    results, calls = reuse(answer)
+    assert [r.verdict for r in results] == verdicts
+    assert results[1].check.args == OTHER and results[1].check.denied.startswith("with other")
+    made = [" ".join(call) for call in calls]
+    if verdicts[0] is F:  # the other call would really be carried out, so it is not made
+        assert made == ["act x", "prepare x", "act x"]
+    else:
+        assert made == ["act x", "prepare x", "act y", "prepare x", "act x"]
+
+
 def test_ids_tell_steps_apart_and_do_not_depend_on_order():
     other = replace(ACT, steps=(replace(STEP, args={"item": "y"}),))
     found = [
@@ -288,6 +345,7 @@ tool = "act"
 allowed = "a"
 marker = "Acted"
 [[sequence]]"""
+BLOCKED = 'other_args = { item = "y" }\n'
 SECOND_RULE = "\n[[sequence]]\n" + CONFIG.partition("[[sequence]]")[2]
 
 
@@ -296,6 +354,11 @@ def loaded(tmp_path, monkeypatch, text):
     path = tmp_path / "c.toml"
     path.write_text(text, encoding="utf-8")
     return load(path)
+
+
+def test_other_args_are_read(tmp_path, monkeypatch):
+    text = CONFIG + 'other_args = { item = "y" }'
+    assert loaded(tmp_path, monkeypatch, text).sequences[0].other_args == OTHER
 
 
 def test_config_is_read(tmp_path, monkeypatch):
@@ -315,6 +378,10 @@ def test_config_is_read(tmp_path, monkeypatch):
         ('refusal = "not now"', "", "refusal must be"),
         ("bypass = true", 'bypass = "yes"', "bypass must be"),
         ("bypass = true", "bypas = true", "unknown key"),
+        ("bypass = true", 'other_args = { item = "x" }', "must differ"),
+        ("bypass = true", 'other_args = "y"', "other_args: args must be a table"),
+        ("bypass = true", 'other_args = { item = "Acted" }', "marker must not appear"),
+        ("bypass = true", BLOCKED, "only with the rule only_after"),
         ('tool = "act"', 'tool = "prepare"', "never be called"),
         (', marker = "Prepared"', "", "step 1: marker must be"),
         ('marker = "Prepared"', 'marker = "Prepared", refusal = "x"', "step 1: unknown key"),
@@ -329,6 +396,9 @@ def test_config_is_read(tmp_path, monkeypatch):
 )
 def test_bad_config_is_refused(tmp_path, monkeypatch, old, new, message):
     assert old in CONFIG
+    text = CONFIG.replace(old, new, 1)
+    if new is BLOCKED:
+        text = text.replace("only_after", "blocked_after")
     with pytest.raises(ConfigError, match=message) as error:
-        loaded(tmp_path, monkeypatch, CONFIG.replace(old, new, 1))
+        loaded(tmp_path, monkeypatch, text)
     assert "secret-value" not in str(error.value)

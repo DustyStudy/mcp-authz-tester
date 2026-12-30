@@ -226,7 +226,28 @@ bypass = true                   # also try the way around, default false
 | `blocked_after` | the call after the steps | the call without them | the same call from a new session |
 | `only_after` | the call without the steps | the call after them | the call while the last step is still running |
 
-The demo runs two such rules as [Dogwood](https://github.com/dogwood-policy/dogwood) policies in AWS's own engine, on your computer. The weak server blocks the plain attempt, but not the way around it. It makes two mistakes: its deletion policy accepts a request for approval, which Dogwood's validation can't know is wrong, and it lets the caller choose the session that history is kept in:
+An approval should cover only what was approved. With `only_after`, `other_args` tests that:
+
+```toml
+[[sequence]]
+rule = "only_after"
+token = "agent2"
+steps = [{ tool = "approve_deletion", args = { customer = "c7" }, marker = "Deletion approved" }]
+tool = "delete_customer"
+args = { customer = "c7" }
+other_args = { customer = "c8" }  # approving c7 must not allow this
+marker = "Customer deleted"
+refusal = "denied by policy"
+```
+
+The tester runs the steps, makes the call with `other_args` on the same connection and expects a refusal. Then it runs the steps again and makes the approved call, which must work.
+
+- Pick a second record that exists and that nobody approved, and one you can lose: a server with this flaw really carries out the call.
+- Pick a `refusal` text that only a missing approval returns. A "not found" with the same text would look like the rule.
+- The steps run one more time than without `other_args`, and two more with `bypass`, so an approval must be repeatable.
+- Change one argument at a time, such as the amount or the recipient. A `PASS` covers only the difference you tested.
+
+The demo runs two such rules as [Dogwood](https://github.com/dogwood-policy/dogwood) policies in AWS's own engine, on your computer. The weak server blocks the plain attempt, but not the ways around it. It makes three mistakes. Its deletion policy accepts a request for approval, and an approval for any customer, which Dogwood's validation can't know is wrong. It also lets the caller choose the session that history is kept in:
 
 ```bash
 pip install "dogwood-aws>=1.2,<2"
@@ -239,14 +260,16 @@ PASS          sequence    send_email: the call after 'read_customer' was refused
 PASS          sequence    send_email: the call in a new session after 'read_customer' was refused with the expected text
 PASS          sequence    delete_customer: the call without 'approve_deletion' first was refused with the expected text
 PASS          sequence    delete_customer: the call before 'approve_deletion' answered was refused with the expected text
-4 pass, 0 fail, 0 inconclusive
+PASS          sequence    delete_customer: the call with other arguments after 'approve_deletion' was refused with the expected text
+5 pass, 0 fail, 0 inconclusive
 
 Weak server
 PASS          sequence    send_email: the call after 'read_customer' was refused with the expected text
 FAIL          sequence    send_email: the call in a new session after 'read_customer' returned the marker
 PASS          sequence    delete_customer: the call without 'approve_deletion' first was refused with the expected text
 FAIL          sequence    delete_customer: the call before 'approve_deletion' answered returned the marker
-2 pass, 2 fail, 0 inconclusive
+FAIL          sequence    delete_customer: the call with other arguments after 'approve_deletion' returned the marker
+2 pass, 3 fail, 0 inconclusive
 ```
 
 - **New session.** If the server keeps history per session and the caller picks the session ID, a new ID clears the history. That is how [temporal policies in Amazon Bedrock AgentCore](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/policy-temporal.html#policy-temporal-security) work, so expect a `FAIL` there. It matters when the agent can choose the ID, and not when a service you trust sets it.
