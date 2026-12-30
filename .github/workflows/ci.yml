@@ -103,3 +103,83 @@ jobs:
 
       - name: Run the README demo
         run: python examples/demo.py
+
+  action:
+    name: Action
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            files.pythonhosted.org:443
+            github.com:443
+            objects.githubusercontent.com:443
+            pypi.org:443
+            release-assets.githubusercontent.com:443
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      # The second install is this repo itself: --no-deps, so nothing unpinned is downloaded.
+      - name: Install
+        run: |
+          pip install --quiet --require-hashes -r requirements-dev.txt
+          pip install --quiet --no-deps --no-build-isolation .
+
+      # Throwaway tokens, signed by a key that exists only while the demo server runs.
+      - name: Start a correct and a flawed server
+        env:
+          PYTHONPATH: examples:tests
+        run: |
+          for name in correct flawed; do
+            nohup python tests/action_fixture.py "$name" > "$name.log" 2>&1 &
+            for _ in $(seq 60); do [ -f "$name.toml" ] && break; sleep 0.5; done
+            # Each server has its own signing key, so each needs its own token variables.
+            sed -i -E "s/^(alice|alice_billing|bob) = \"(.*)\"/\1 = \"${name^^}_\2\"/" "$name.toml"
+            sed -i -E "s/^(ALICE|ALICE_BILLING|BOB)=/${name^^}_\1=/" "$GITHUB_ENV"
+          done
+
+      - name: Correct server
+        uses: ./
+        with:
+          config: correct.toml
+          upload-sarif: "false"
+
+      - name: Flawed server
+        id: flawed
+        continue-on-error: true
+        uses: ./
+        with:
+          config: flawed.toml
+          upload-sarif: "false"
+
+      - name: Unusable config
+        id: unusable
+        continue-on-error: true
+        uses: ./
+        with:
+          config: missing.toml
+          upload-sarif: "false"
+
+      - name: The action failed when it should
+        env:
+          FLAWED: ${{ steps.flawed.outcome }} ${{ steps.flawed.outputs.exit-code }}
+          UNUSABLE: ${{ steps.unusable.outcome }} ${{ steps.unusable.outputs.exit-code }}
+          SARIF: ${{ steps.flawed.outputs.sarif-file }}
+        run: |
+          [ "$FLAWED" = "failure 1" ]
+          [ "$UNUSABLE" = "failure 2" ]
+          # The unusable run removes the SARIF of the run before it, so nothing stale is uploaded.
+          [ -n "$SARIF" ] && [ ! -f "$SARIF" ]

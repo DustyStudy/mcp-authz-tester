@@ -113,3 +113,13 @@ def test_one_time_action_is_not_used_up_by_the_allowed_call(monkeypatch):
     monkeypatch.setattr(checks, "_call", call)
     config = Config("", None, {"a": "1", "b": "2"}, (Check("scope", "approve", "a", "b", "m"),))
     assert [r.verdict for r in asyncio.run(checks.run(config))] == [F]
+
+
+def test_line_numbers_fall_back_when_checks_are_an_inline_array(write):
+    assert load(write(GOOD)).checks[0].line == 6
+    head = GOOD.partition("[tokens]")[0]
+    inline = (
+        'check = [{ kind = "scope", tool = "t", allowed = "a", denied = "b", marker = "m" }]\n'
+        '[tokens]\na = "TOKEN_A"\nb = "TOKEN_B"\n'
+    )
+    assert load(write(head + inline)).checks[0].line == 1
