@@ -266,7 +266,8 @@ async def _judge_sequence(config: Config, sequence: Sequence) -> list[Result]:
                 # Both calls after one run of the steps, or the steps could have allowed the
                 # second call without yet allowing the first.
                 then = await _call(config.url, token, check, header, other=other, tried=tried)
-                result = judge(other.denied, tried[0] if tried else then, f"{after} and it", then)
+                reply = next(filter(_got_through, tried), tried[0] if tried else then)
+                result = judge(other.denied, reply, f"{after} and it", then)
                 if result.verdict is Verdict.PASS and tried[0][0] is not first[0]:
                     detail = f"{result.detail}, unlike the call {before}, which {first[0]}"
                     result = replace(result, verdict=Verdict.INCONCLUSIVE, detail=detail)
@@ -493,8 +494,8 @@ async def _call(
     """What the server did with one tool call, after its steps. The note never holds response text.
 
     Early: make the call while the last step is still waiting for its reply. Sessions receives any
-    session ID that the server gives out. Other: a call to make between the steps and the call.
-    Tried receives what became of it.
+    session ID that the server gives out. Other: a call to make between the steps and the call,
+    and again after it. Tried receives what became of it each time.
     """
     connecting = 0  # HTTP status of the newest reply before any tool call
     called: dict[str, int] = {}  # HTTP status of the newest reply to a call of each tool
@@ -527,7 +528,7 @@ async def _call(
     try:
         async with (
             # The client's own timeouts restart with every byte.
-            asyncio.timeout(TIMEOUT_S * (1 + len(check.steps) + bool(other))),
+            asyncio.timeout(TIMEOUT_S * (1 + len(check.steps) + 2 * bool(other))),
             _http(url, token, record, session_header=session_header) as http,
             Client(
                 streamable_http_client(url, http_client=http),
@@ -548,6 +549,9 @@ async def _call(
                     outcome = await _overtake(one, client, check)
                 else:
                     outcome = await one(client, check)
+                if other and tried and outcome == WORKS and not _got_through(tried[0]):
+                    # Again, now that what the steps allow is known to be in effect.
+                    tried.append(await one(client, other))
     except Exception as e:  # noqa: BLE001
         if outcome is None:  # otherwise only closing the connection failed
             if connected:
@@ -559,6 +563,10 @@ async def _call(
             http_status = f"HTTP {connecting}, " if connecting >= 300 else ""
             return Reply.ERROR, f" before the tool was called ({http_status}{type(e).__name__})"
     return outcome or (Reply.ERROR, "")
+
+
+def _got_through(outcome: tuple[Reply, str]) -> bool:
+    return outcome[0] in (Reply.EXPOSED, Reply.LEAKED)
 
 
 async def _overtake(one: Any, client: Client, check: Check) -> tuple[Reply, str]:

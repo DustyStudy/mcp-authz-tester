@@ -301,8 +301,21 @@ def approved_or(otherwise):
     return lambda item, ok: "Acted" if item in ok else otherwise() if ok else refuse()
 
 
-USUAL = ["act x", "prepare x", "act y", "act x"]
-AGAIN = [*USUAL, "prepare x", "act x"]
+FAILED = ["act x", "prepare x", "act y", "act x"]
+USUAL = [*FAILED, "act y"]
+AGAIN = [*FAILED, "prepare x", "act x"]
+
+
+def late():
+    """Any approval will do, but it takes effect only after the first call that follows it."""
+    asked = []
+
+    def answer(item, ok):
+        if ok:
+            asked.append(item)
+        return "Acted" if len(asked) > 1 else refuse()
+
+    return answer
 
 
 @pytest.mark.parametrize(
@@ -311,8 +324,9 @@ AGAIN = [*USUAL, "prepare x", "act x"]
         (approved_or(refuse), [P, P], USUAL),
         (once, [P, P], USUAL),
         (strict, [P, I], AGAIN),
-        (lambda _, ok: "Acted" if ok else refuse(), [P, F], USUAL),  # any approval will do
+        (lambda _, ok: "Acted" if ok else refuse(), [P, F], FAILED),  # any approval will do
         (lambda _, ok: "Acted" if ok and ok.pop() else refuse(), [P, F], AGAIN),  # but only once
+        (late(), [P, F], USUAL),
         # Any two approvals will do. After one, neither call works, so nothing is shown.
         (lambda _, ok: "Acted" if len(ok) > 1 else refuse(), [P, I], AGAIN),
         # No rule. The other call would really be carried out, so it is not made.
@@ -330,7 +344,7 @@ def test_approval_must_not_allow_another_call(answer, verdicts, expected_calls):
     assert results[1].check.denied == "with other arguments after 'prepare'"
     assert [f"{tool} {item}" for tool, item, _ in calls] == expected_calls
     if expected_calls is USUAL:  # one session, so both calls have the same history
-        assert calls[0][2] != calls[1][2] == calls[2][2] == calls[3][2]
+        assert calls[0][2] != calls[1][2] and len({session for _, _, session in calls[1:]}) == 1
 
 
 def test_one_time_approvals_leave_nothing_behind_for_the_next_run():
