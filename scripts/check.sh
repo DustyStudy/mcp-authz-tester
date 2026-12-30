@@ -3,10 +3,12 @@
 # CI (the `check` job in .github/workflows/ci.yml) and the Claude Stop hook both run this.
 # Quiet on success: print details for failures only, because the hook shows just the last
 # 60 lines. Slow checks belong in CI only.
-# Tools: list the install command here, e.g. pip install --require-hashes -r requirements-ci.txt,
-# and put the same command in the cloud environment's setup script.
+# Tools (also for the cloud environment's setup script):
+#   pip install --require-hashes -r requirements-dev.txt
+#   pip install --no-deps --no-build-isolation .
 set -uo pipefail
 cd "$(dirname "$0")/.." || exit 1
+PATH="$PWD/.venv/bin:$PWD/.venv/Scripts:$PATH" # a local .venv, on Linux and macOS or on Windows
 
 failures=()
 
@@ -18,15 +20,10 @@ run() {
   fi
 }
 
-# --- Add this repo's checks below. Examples: ---------------------------------------------
-# Terraform:
-#   run "terraform fmt" terraform fmt -check -recursive
-#   for d in envs/*/; do run "validate $d" terraform -chdir="$d" validate; done  # after init -backend=false
-# Python (tools from a hash-pinned requirements file):
-#   run "ruff" ruff check .
-#   run "pytest" python3 -m pytest tests -q
-# ----------------------------------------------------------------------------------------
 run "check.sh syntax" bash -n scripts/check.sh
+run "ruff check" ruff check .
+run "ruff format" ruff format --check .
+run "pytest" pytest -q --tb=short
 
 if ((${#failures[@]})); then
   echo
