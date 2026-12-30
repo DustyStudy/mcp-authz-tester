@@ -2,7 +2,7 @@
 
 What changed in each release, and what to do when you upgrade.
 
-## Unreleased
+## v0.4.0 (2026-12-30)
 
 - **Deployed tools.** `--deployed-tools FILE`, or `deployed-tools` in the Action, compares the access policy with the names of the tools you deployed, so `coverage` also finds a tool that is hidden from every role. See [Deployed tools](README.md#deployed-tools).
 - **Approval reuse.** `other_args` on an `only_after` rule tests that approving one action doesn't allow another, such as deleting a different customer. See [Call order](README.md#call-order).

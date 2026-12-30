@@ -4,7 +4,7 @@ build-backend = "hatchling.build"
 
 [project]
 name = "mcp-authz-tester"
-version = "0.3.0"
+version = "0.4.0"
 description = "Test whether an MCP server enforces token audience, tool scopes and per-user access"
 readme = "README.md"
 license = "MIT"
