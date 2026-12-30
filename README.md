@@ -1,5 +1,9 @@
 # MCP Authorization Tester
 
+[![CI](https://github.com/DustyStudy/mcp-authz-tester/actions/workflows/ci.yml/badge.svg)](https://github.com/DustyStudy/mcp-authz-tester/actions/workflows/ci.yml)
+[![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
+[![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/DustyStudy/mcp-authz-tester/badge)](https://scorecard.dev/viewer/?uri=github.com/DustyStudy/mcp-authz-tester)
+
 **Check that your MCP server refuses the calls it should refuse.**
 
 Signing users in is only half of MCP security. The server must also reject tokens issued for other services, enforce scopes on each tool, and keep one user out of another's data. This command-line tool makes those calls against your running server with your own test tokens and tells you which ones got through. It is for teams that run an MCP server behind OAuth.
@@ -49,14 +53,16 @@ Every check makes the same tool call twice: first with a token that should be re
 > The tool makes real tool calls. Test only servers you are authorized to test, use test accounts, and pick calls that are safe to run twice.
 
 1. Copy [`examples/authz.toml`](examples/authz.toml) and set your server's URL, tools and arguments.
-2. Get the test tokens from your identity provider and put them in the environment variables the file names. Tokens never go in the file, and the tool never prints them.
+2. Get the test tokens from your identity provider and put them in the environment variables the file names. Tokens never go in the file, and the tool never prints their values or any response text.
 3. Run it:
 
 ```bash
 mcp-authz-tester authz.toml
 ```
 
-`marker` is a piece of text that only a successful call returns, such as a phrase from the test user's note. It must not appear in the arguments, because refusals often repeat them.
+`marker` is a piece of text that only a successful call returns, such as a phrase from the test user's note. It must not appear in the tool name or the arguments, because refusals often repeat them.
+
+For the `audience` check, the denied token needs a different `aud` and every scope the allowed token has. Otherwise the server could be refusing it for its scopes.
 
 ## Results
 
@@ -64,7 +70,12 @@ mcp-authz-tester authz.toml
 | --- | --- |
 | `PASS` | The allowed call worked and the denied one was refused. |
 | `FAIL` | The denied call got through. |
-| `INCONCLUSIVE` | The check proved nothing: the allowed call didn't work, a token had expired, the server returned an error, or the tokens don't fit the check. |
+| `INCONCLUSIVE` | The check proved nothing: the allowed call didn't work, a JWT had expired, the server turned the denied token away before the tool was called, the server returned an error, or the tokens don't fit the check. |
+
+These replies count as a refusal:
+
+- `audience`: only HTTP 401. A 403 says the token was accepted but lacks a permission.
+- `scope` and `cross_user`: a tool error, HTTP 403 or MCP error `-32602`, in reply to the tool call. Other MCP error codes can also mean an outage, so they give `INCONCLUSIVE`.
 
 The exit code is 0 when every check passes, 1 when any fails, and 2 when any is inconclusive or the config is unusable, so a CI job never goes green on a check that didn't run.
 
@@ -87,9 +98,9 @@ steps:
       BOB_TOKEN: ${{ secrets.BOB_TOKEN }}
 ```
 
-- Access tokens usually expire within the hour, so fetch fresh ones from your identity provider in an earlier step instead of storing them. An expired token gives `INCONCLUSIVE`, never `PASS`.
+- Access tokens usually expire within the hour, so fetch fresh ones from your identity provider in an earlier step instead of storing them. Mask each one with `echo "::add-mask::$TOKEN"` before you write it to `$GITHUB_ENV`, or later steps show it in the log. An expired JWT gives `INCONCLUSIVE`, never `PASS`.
 - Alerts need a public repository or GitHub Advanced Security. Without either, set `upload-sarif: "false"`: the job still fails, and the log shows the results.
-- Workflows for pull requests from forks get no secrets, so the job fails there. Run it on pushes or deployments.
+- The config decides which variables are sent to which server, so anyone who can edit it can take the tokens. Run the Action on pushes to a protected branch or on deployments, not on pull requests, and never with `pull_request_target` on a pull request's code.
 
 [`action.yml`](action.yml) lists every input and output. Other CI systems can run `mcp-authz-tester authz.toml --sarif results.sarif`.
 
@@ -120,8 +131,10 @@ The lab uses throwaway passwords and listens on loopback only.
 
 - It tests the calls you list. It doesn't discover tools or guess which ones are sensitive.
 - It supports MCP over Streamable HTTP, not stdio.
-- `audience` needs JWT access tokens, because it has to confirm that only the audience differs. Opaque tokens give `INCONCLUSIVE`.
-- A tool that fails for another reason, only for the denied user, looks the same as a refusal.
+- `audience` needs JWT access tokens, because it compares their issuer, audience and scopes. Opaque tokens give `INCONCLUSIVE`. It can't verify signatures, so use a denied token that works at its own service. Roles and custom permission claims are not compared.
+- A tool that fails for another reason, only for the denied user, looks the same as a refusal. So does an expired opaque token if the server accepts it at first and rejects it inside the tool.
+- `cross_user` passes when the denied call succeeds without the marker, because that is how a search hides another user's data. Pick a marker that is in the data itself.
+- It looks for the marker in the tool's result or MCP error, not in log messages or in the body of an HTTP error.
 - It doesn't check whether your server forwards the user's token to other services. That can't be seen from outside.
 
 ## Development
@@ -131,6 +144,8 @@ pip install --require-hashes -r requirements-dev.txt
 pip install --no-deps --no-build-isolation -e .
 ruff check . && ruff format --check . && pytest
 ```
+
+Report security problems [privately](SECURITY.md).
 
 ## License
 

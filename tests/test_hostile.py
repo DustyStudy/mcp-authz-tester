@@ -1,0 +1,206 @@
+"""Servers that misbehave: none of them may turn into a PASS, a hang or a leaked token."""
+
+import asyncio
+import contextlib
+import json
+import os
+import socket
+import subprocess
+import sys
+import threading
+import time
+from pathlib import Path
+
+import pytest
+import uvicorn
+
+from mcp_authz_tester import checks, cli
+from mcp_authz_tester.checks import Verdict
+from mcp_authz_tester.config import Check, Config
+
+INIT = {
+    "protocolVersion": "2025-11-25",
+    "capabilities": {"tools": {}},
+    "serverInfo": {"name": "x", "version": "1"},
+}
+JSON = {"content-type": "application/json"}
+HIDDEN = {"error": {"code": -32602, "message": "Unknown tool"}}
+
+
+def text(value, is_error=False):
+    return {"result": {"content": [{"type": "text", "text": value}], "isError": is_error}}
+
+
+OK = text("SECRET")
+
+
+@contextlib.contextmanager
+def serve(answer):
+    """answer(method, denied) gives a JSON-RPC result or error, (status, headers, body) or None."""
+
+    async def app(scope, receive, send):
+        body, more = b"", True
+        while more:
+            message = await receive()
+            body, more = body + message.get("body", b""), message.get("more_body", False)
+        denied = dict(scope["headers"]).get(b"authorization") == b"Bearer bad-token"
+        request = json.loads(body) if scope["method"] == "POST" else {"method": scope["method"]}
+        reply = answer(request["method"], denied)
+        if reply is None:
+            reply = {
+                "initialize": {"result": INIT},
+                "tools/list": {"result": {"tools": []}},
+                "GET": (405, {}, b""),
+                "DELETE": (200, {}, b""),
+                "notifications/initialized": (202, {}, b""),
+            }.get(request["method"], {"error": {"code": -32601, "message": "no"}})
+        if isinstance(reply, dict):
+            document = {"jsonrpc": "2.0", "id": request.get("id"), **reply}
+            reply = (200, {**JSON, "mcp-session-id": "s1"}, json.dumps(document).encode())
+        status, headers, content = reply
+        raw = [(k.encode(), v.encode()) for k, v in headers.items()]
+        await send({"type": "http.response.start", "status": status, "headers": raw})
+        for part in content if isinstance(content, list) else [content]:
+            await send({"type": "http.response.body", "body": part, "more_body": True})
+            if isinstance(content, list):
+                await asyncio.sleep(0.2)
+        await send({"type": "http.response.body", "body": b""})
+
+    with socket.create_server(("127.0.0.1", 0)) as sock:
+        server = uvicorn.Server(uvicorn.Config(app, log_level="critical", lifespan="off"))
+        thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+        thread.start()
+        while not server.started:
+            time.sleep(0.02)
+        yield f"http://127.0.0.1:{sock.getsockname()[1]}/mcp"
+        server.should_exit = server.force_exit = True
+        thread.join(5)
+
+
+def verdict(answer, kind="scope", marker="SECRET"):
+    check = Check(kind, "approve", "good", "bad", marker)
+    with serve(answer) as url:
+        config = Config(url, None, {"good": "good-token", "bad": "bad-token"}, (check,))
+        [result] = asyncio.run(checks.run(config))
+    return result.verdict
+
+
+def denied_call(reply):
+    return lambda method, denied: (reply if denied else OK) if method == "tools/call" else None
+
+
+def test_marker_counts_even_if_the_server_refuses_what_follows():
+    def answer(method, denied):
+        if method == "tools/call":
+            return OK
+        return (403, {}, b"") if denied and method in ("tools/list", "DELETE") else None
+
+    assert verdict(answer) is Verdict.FAIL
+
+
+@pytest.mark.parametrize("kind", ["scope", "cross_user"])
+@pytest.mark.parametrize("status", [401, 403])
+def test_token_refused_before_the_tool_call_proves_nothing(kind, status):
+    def answer(method, denied):
+        if denied:
+            return (status, {}, b"")
+        return OK if method == "tools/call" else None
+
+    assert verdict(answer, kind) is Verdict.INCONCLUSIVE
+
+
+@pytest.mark.parametrize(
+    ("reply", "expected"),
+    [
+        ((403, {}, b""), Verdict.PASS),
+        (HIDDEN, Verdict.PASS),
+        (text("no", is_error=True), Verdict.PASS),
+        (text("no: SECRET", is_error=True), Verdict.FAIL),
+        ({"error": {"code": -32602, "message": "no", "data": {"x": ["SECRET"]}}}, Verdict.FAIL),
+        ({"error": {"code": -32000, "message": "busy"}}, Verdict.INCONCLUSIVE),
+        ((302, {"location": "https://login.example.com/"}, b""), Verdict.INCONCLUSIVE),
+        ((200, {"content-type": "text/html"}, b"<html>"), Verdict.INCONCLUSIVE),
+        ((200, JSON, b"{oops"), Verdict.INCONCLUSIVE),
+        ((200, {"content-type": "text/event-stream"}, b": ping\n\n"), Verdict.INCONCLUSIVE),
+        ((503, {}, b""), Verdict.INCONCLUSIVE),
+    ],
+)
+def test_reply_to_the_denied_call(reply, expected, monkeypatch):
+    monkeypatch.setattr(checks, "TIMEOUT_S", 3.0)
+    assert verdict(denied_call(reply)) is expected
+
+
+def test_allowed_call_that_errors_proves_nothing():
+    def answer(method, denied):
+        if method == "tools/call":
+            return (403, {}, b"") if denied else text("SECRET missing", is_error=True)
+        return None
+
+    assert verdict(answer) is Verdict.INCONCLUSIVE
+
+
+def test_marker_does_not_match_protocol_fields():
+    answer = denied_call((403, {}, b""))
+    assert verdict(answer, marker="text") is Verdict.INCONCLUSIVE
+
+
+def test_slow_close_neither_hangs_nor_loses_the_result(monkeypatch):
+    monkeypatch.setattr(checks, "TIMEOUT_S", 1.5)
+
+    def answer(method, _):
+        if method == "DELETE":
+            return (200, {}, [b"x"] * 100)
+        return OK if method == "tools/call" else None
+
+    start = time.monotonic()
+    assert verdict(answer) is Verdict.FAIL
+    assert time.monotonic() - start < 10
+
+
+def test_call_that_hangs_is_not_judged_by_an_older_reply(monkeypatch):
+    """The server lets the tool run, but answers 401 to the notification before it."""
+    monkeypatch.setattr(checks, "TIMEOUT_S", 1.5)
+
+    def answer(method, denied):
+        if method == "notifications/initialized" and denied:
+            return (401, {}, b"")
+        if method == "tools/call":
+            return (200, JSON, [b" "] * 100) if denied else OK
+        return None
+
+    check = Check("scope", "approve", "good", "bad", "SECRET")
+    with serve(answer) as url:
+        reply, note = asyncio.run(checks._call(url, "bad-token", check))
+    assert reply is checks.Reply.ERROR
+    assert "during the tool call" in note
+
+
+def test_echoed_token_is_not_printed(tmp_path):
+    """As a real process: pytest's own log handler would hide what Python prints by default."""
+
+    def answer(method, denied):
+        token = b'"Bearer bad-token"' if denied else b'"Bearer good-token"'
+        return (200, JSON, token) if method == "initialize" else None
+
+    path = tmp_path / "authz.toml"
+    with serve(answer) as url:
+        path.write_text(
+            f'url = "{url}"\n[tokens]\ngood = "GOOD"\nbad = "BAD"\n[[check]]\nkind = "scope"\n'
+            'tool = "читать"\nallowed = "good"\ndenied = "bad"\nmarker = "SECRET"\n',
+            encoding="utf-8",
+        )
+        done = subprocess.run(  # noqa: S603 - our own command
+            [sys.executable, "-m", "mcp_authz_tester.cli", str(path)],
+            env={
+                **os.environ,
+                "PYTHONPATH": str(Path(cli.__file__).parents[1]),
+                "PYTHONIOENCODING": "cp1252",
+                "GOOD": "good-token",
+                "BAD": "bad-token",
+            },
+            capture_output=True,
+            text=True,
+            timeout=60,
+        )
+    assert done.returncode == 2 and "INCONCLUSIVE" in done.stdout
+    assert "-token" not in done.stdout + done.stderr

@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import asyncio
 import json
+import logging
 import sys
 from pathlib import Path
 from urllib.parse import urlsplit
@@ -23,6 +24,8 @@ def report(results: list[Result]) -> int:
 
 
 def main() -> int:
+    for stream in (sys.stdout, sys.stderr):  # a Windows pipe may not hold every character
+        stream.reconfigure(errors="backslashreplace")
     parser = argparse.ArgumentParser(prog="mcp-authz-tester", description=__doc__)
     parser.add_argument("config", type=Path, help="TOML file naming the server, tokens and checks")
     parser.add_argument("--sarif", type=Path, metavar="FILE", help="also write SARIF 2.1.0")
@@ -35,11 +38,18 @@ def main() -> int:
     url = urlsplit(config.url)
     if url.scheme == "http" and url.hostname not in ("localhost", "127.0.0.1", "::1"):
         print("warning: tokens will be sent over plain http", file=sys.stderr)
+    # The MCP client logs parts of bad responses, and a server can echo the token in one.
+    logging.disable(logging.CRITICAL)
     results = asyncio.run(run(config))
+    code = report(results)
     if options.sarif:
         document = json.dumps(to_sarif(results, options.config), indent=2)
-        options.sarif.write_text(document, encoding="utf-8")
-    return report(results)
+        try:
+            options.sarif.write_text(document, encoding="utf-8")
+        except OSError as e:
+            print(f"cannot write {options.sarif}: {e.strerror}", file=sys.stderr)
+            return code or 2
+    return code
 
 
 if __name__ == "__main__":

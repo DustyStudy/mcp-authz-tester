@@ -150,6 +150,7 @@ jobs:
             sed -i -E "s/^(alice|alice_billing|bob) = \"(.*)\"/\1 = \"${name^^}_\2\"/" "$name.toml"
             sed -i -E "s/^(ALICE|ALICE_BILLING|BOB)=/${name^^}_\1=/" "$GITHUB_ENV"
           done
+          sed -n -E 's/^[A-Z_]+=(eyJ.*)$/::add-mask::\1/p' "$GITHUB_ENV"
 
       - name: Correct server
         uses: ./
