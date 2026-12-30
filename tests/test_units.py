@@ -1,4 +1,5 @@
 import asyncio
+from pathlib import Path
 
 import jwt
 import pytest
@@ -20,6 +21,7 @@ P, F, I = Verdict.PASS, Verdict.FAIL, Verdict.INCONCLUSIVE  # noqa: E741
         (Reply.REFUSED, I, P, P),
         (Reply.FORBIDDEN, I, P, P),
         (Reply.UNAUTHORIZED, P, I, I),
+        (Reply.TURNED_AWAY, I, I, I),
         (Reply.ERROR, I, I, I),
     ],
 )
@@ -156,3 +158,85 @@ def test_missing_scopes(allowed, denied, missing):
         return jwt.encode(claims, "k" * 32, algorithm="HS256")
 
     assert checks._missing_scopes(token(allowed), token(denied)) == missing
+
+
+POLICY = (
+    GOOD.replace("[tokens]", 'roles = ["a", "b"]\n[tokens]').partition("[[check]]")[0]
+    + """
+[[tool]]
+name = "write"
+allow = ["a"]
+marker = "done"
+[[tool]]
+name = "read"
+allow = ["a", "b"]
+untested = "harmless"
+"""
+)
+
+
+def test_policy_loads(write):
+    config = load(write(POLICY))
+    assert config.roles == ("a", "b") and config.checks == ()
+    assert [(t.name, t.allow, t.marker, t.line) for t in config.tools] == [
+        ("write", ("a",), "done", 8),
+        ("read", ("a", "b"), None, 12),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "message"),
+    [
+        ('roles = ["a", "b"]', "", "roles must be a list"),
+        ('roles = ["a", "b"]', 'roles = ["a", "x"]', "from .tokens."),
+        ('roles = ["a", "b"]', 'roles = ["a", "a"]', "different names"),
+        ('allow = ["a"]', 'allow = ["pasted-secret-value"]', "from roles"),
+        ('allow = ["a"]', 'allow = "a"', "must be a list"),
+        ('allow = ["a"]', "allow = []", "if a role may make it"),
+        ('marker = "done"', "", "marker must be"),
+        ('untested = "harmless"', 'untested = ""', "untested must be"),
+        ('untested = "harmless"', 'untested = "x"\nmarker = "y"', "unknown key 'marker'"),
+        ('name = "read"', 'name = "write"', "only one"),
+        ('b = "TOKEN_B"', 'b = "TOKEN_A"', "repeat a token"),
+    ],
+)
+def test_bad_policy_is_refused(write, old, new, message):
+    with pytest.raises(ConfigError, match=message) as e:
+        load(write(POLICY.replace(old, new)))
+    assert "pasted-secret-value" not in str(e.value)
+
+
+def test_token_check_takes_expired_but_not_denied(write):
+    token = GOOD.replace('"scope"', '"token"')
+    assert load(write(token.replace("denied", "expired"))).checks[0].denied == "b"
+    assert load(write(token.replace('denied = "b"', ""))).checks[0].denied == ""
+    with pytest.raises(ConfigError, match="unknown key 'denied'"):
+        load(write(token))
+
+
+def test_altered_token_keeps_its_claims():
+    token = jwt.encode({"sub": "x"}, "k" * 32, algorithm="HS256")
+    for bad in (checks._altered(token), checks._unsigned(token)):
+        assert bad != token and checks._claims(bad) == {"sub": "x"}
+    assert jwt.get_unverified_header(checks._unsigned(token)) == {"alg": "none", "typ": "JWT"}
+    assert checks._altered("opaque") != "opaque" and checks._unsigned("opaque") is None
+
+
+def test_example_config_loads(monkeypatch):
+    for name in ("ALICE_TOKEN", "ALICE_OTHER_TOKEN", "BOB_TOKEN"):
+        monkeypatch.setenv(name, name)
+    config = load(Path(__file__).parents[1] / "examples" / "authz.toml")
+    assert (len(config.checks), len(config.tools)) == (4, 2)
+
+
+@pytest.mark.parametrize("headers", [{"kid": "k1", "typ": "at+jwt"}, {"crit": ["x"], "x": 1}])
+def test_made_tokens_keep_the_header_and_only_the_signature_changes(headers):
+    token = jwt.encode({"sub": "x"}, "k" * 32, algorithm="HS256", headers=headers)
+    header, claims = checks._decode(token)
+    assert checks._decode(checks._unsigned(token)) == ({**header, "alg": "none"}, claims)
+    assert checks._altered(token).rpartition(".")[0] == token.rpartition(".")[0]
+
+
+def test_expired_token_from_another_key_proves_nothing():
+    new, old = (jwt.encode({"sub": "x"}, "k" * 32, headers={"kid": kid}) for kid in ("2", "1"))
+    assert checks._differs(new, old) and not checks._differs(new, new)

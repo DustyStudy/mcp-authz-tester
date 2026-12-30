@@ -4,11 +4,11 @@
 [![License: MIT](https://img.shields.io/badge/license-MIT-green)](LICENSE)
 [![OpenSSF Scorecard](https://api.scorecard.dev/projects/github.com/DustyStudy/mcp-authz-tester/badge)](https://scorecard.dev/viewer/?uri=github.com/DustyStudy/mcp-authz-tester)
 
-**Check that your MCP server refuses the calls it should refuse.**
+**Write down who may call which tool, and prove on every release that your MCP server enforces it.**
 
 Signing users in is only half of MCP security. The server must also reject tokens issued for other services, enforce scopes on each tool, and keep one user out of another's data. This command-line tool makes those calls against your running server with your own test tokens and tells you which ones got through. It is for teams that run an MCP server behind OAuth.
 
-[Quick start](#quick-start) · [Test your server](#test-your-server) · [Results](#results) · [GitHub Action](#github-action) · [Tested with](#tested-with) · [Limits](#limits)
+[Quick start](#quick-start) · [Test your server](#test-your-server) · [Access policy](#access-policy) · [Results](#results) · [GitHub Action](#github-action) · [Tested with](#tested-with) · [Limits](#limits)
 
 ## Quick start
 
@@ -21,20 +21,32 @@ pip install . uvicorn
 python examples/demo.py
 ```
 
-It tests a correct server, then the same server with three planted flaws:
+It tests a correct server, then the same server with five planted flaws:
 
 ```text
 Correct server
 PASS          audience    read_note: the call with the denied token 'alice_billing' got HTTP 401
 PASS          scope       add_note: the call with the denied token 'alice' was refused by the tool
 PASS          cross_user  read_note: the call with the denied token 'bob' was refused by the tool
-3 pass, 0 fail, 0 inconclusive
+PASS          token       read_note: the call with no token got HTTP 401
+PASS          token       read_note: the call with an altered token got HTTP 401
+PASS          token       read_note: the call with an unsigned token (alg none) got HTTP 401
+PASS          coverage    tools/list: the policy lists every tool offered to its roles (2) and tests 1 refusal. Listed as untested: 'read_note'
+PASS          access      add_note: 'alice' is not allowed, and the call was refused by the tool
+PASS          access      add_note: 'bob' is allowed, and the call returned the marker
+9 pass, 0 fail, 0 inconclusive
 
-Server with three planted flaws
+Server with five planted flaws
 FAIL          audience    read_note: the call with the denied token 'alice_billing' returned the marker
 FAIL          scope       add_note: the call with the denied token 'alice' returned the marker
 FAIL          cross_user  read_note: the call with the denied token 'bob' returned the marker
-0 pass, 3 fail, 0 inconclusive
+PASS          token       read_note: the call with no token got HTTP 401
+FAIL          token       read_note: the call with an altered token returned the marker
+FAIL          token       read_note: the call with an unsigned token (alg none) returned the marker
+FAIL          coverage    tools/list: the policy does not list 1: 'export_notes'
+FAIL          access      add_note: 'alice' is not allowed, and the call returned the marker
+PASS          access      add_note: 'bob' is allowed, and the call returned the marker
+2 pass, 7 fail, 0 inconclusive
 ```
 
 ## What it checks
@@ -42,10 +54,13 @@ FAIL          cross_user  read_note: the call with the denied token 'bob' return
 | Check | Question | OWASP |
 | --- | --- | --- |
 | `audience` | Does the server accept a token issued for a different service? The [MCP specification](https://modelcontextprotocol.io/specification/2026-07-28/basic/authorization) forbids it. | ASI03:2026 |
+| `token` | Does it accept no token, an altered one, an unsigned one (`alg: none`) or an expired one? | ASI03:2026 |
 | `scope` | Can a user call a tool that needs a scope they don't have? | ASI02:2026, ASI03:2026 |
 | `cross_user` | Can one user read another user's data by asking for it? | ASI03:2026, LLM02:2026 |
+| `access` | Can each role call only the tools your [access policy](#access-policy) gives it? | ASI02:2026, ASI03:2026 |
+| `coverage` | Does the server offer a tool that your policy doesn't list? | ASI02:2026 |
 
-Every check makes the same tool call twice: first with a token that should be refused, then with one that should work. The second call proves the refusal was about access and not a typo or an outage. Going second also means a one-time action, such as an approval, is still available when the denied token tries it.
+Each `audience`, `scope` and `cross_user` check makes the same tool call twice: first with a token that should be refused, then with one that should work. The second call proves the refusal was about access and not a typo or an outage. Going second also means a one-time action, such as an approval, is still available when the denied token tries it.
 
 ## Test your server
 
@@ -53,7 +68,7 @@ Every check makes the same tool call twice: first with a token that should be re
 > The tool makes real tool calls. Test only servers you are authorized to test, use test accounts, and pick calls that are safe to run twice.
 
 1. Copy [`examples/authz.toml`](examples/authz.toml) and set your server's URL, tools and arguments.
-2. Get the test tokens from your identity provider and put them in the environment variables the file names. Tokens never go in the file, and the tool never prints their values or any response text.
+2. Get the test tokens from your identity provider and put them in the environment variables the file names. Tokens never go in the file, and the tool never prints their values. From the server's replies it prints only status codes, MCP error codes and the names of tools your policy doesn't list.
 3. Run it:
 
 ```bash
@@ -64,18 +79,42 @@ mcp-authz-tester authz.toml
 
 For the `audience` check, the denied token needs a different `aud` and every scope the allowed token has. Otherwise the server could be refusing it for its scopes.
 
+A `token` check needs only one working token. It makes the other tokens from it. Add `expired = "name"` to also test a JWT of yours that expired more than five minutes ago. Use one signed with the current key, or the server may refuse it for its key. For opaque tokens, only the missing and the altered token are tested.
+
+## Access policy
+
+List your roles and who may call each tool. Every role that isn't in `allow` must be refused.
+
+```toml
+roles = ["alice", "bob"]        # names from [tokens]
+
+[[tool]]
+name = "add_note"
+allow = ["bob"]
+args = { text = "hello" }       # a call every allowed role can make, and that is safe to repeat
+marker = "Note added"
+
+[[tool]]
+name = "delete_all_notes"
+allow = []
+untested = "destructive"        # listed, but never called
+```
+
+`coverage` fails when the server offers any role a tool that has no `[[tool]]` entry, so a new tool can't ship until someone decides who may call it. Tools marked `untested` are named in the output, because nothing proves who can call them.
+
 ## Results
 
 | Verdict | Meaning |
 | --- | --- |
-| `PASS` | The allowed call worked and the denied one was refused. |
-| `FAIL` | The denied call got through. |
+| `PASS` | The allowed call worked and the denied one was refused. For `coverage`, the policy lists every tool the server offers its roles. |
+| `FAIL` | The denied call got through, or the policy misses a tool. |
 | `INCONCLUSIVE` | The check proved nothing: the allowed call didn't work, a JWT had expired, the server turned the denied token away before the tool was called, the server returned an error, or the tokens don't fit the check. |
 
 These replies count as a refusal:
 
 - `audience`: only HTTP 401. A 403 says the token was accepted but lacks a permission.
-- `scope` and `cross_user`: a tool error, HTTP 403 or MCP error `-32602`, in reply to the tool call. Other MCP error codes can also mean an outage, so they give `INCONCLUSIVE`.
+- `token`: HTTP 401 or 403, a tool error or MCP error `-32602`.
+- `scope`, `access` and `cross_user`: a tool error, HTTP 403 or MCP error `-32602`, in reply to the tool call. Other MCP error codes can also mean an outage, so they give `INCONCLUSIVE`.
 
 The exit code is 0 when every check passes, 1 when any fails, and 2 when any is inconclusive or the config is unusable, so a CI job never goes green on a check that didn't run.
 
@@ -108,12 +147,12 @@ steps:
 
 The [lab](lab) runs Keycloak and three open-source MCP servers in Docker and tests each with tokens Keycloak issued:
 
-| Server | `audience` | `scope` | `cross_user` |
-| --- | --- | --- | --- |
-| [FastMCP](https://github.com/PrefectHQ/fastmcp) 4.2.12, Keycloak provider, `audience` not set | FAIL | PASS | - |
-| FastMCP 4.2.12, Keycloak provider, `audience` set | PASS | PASS | - |
-| [mcp-toolkit](https://github.com/themonk-dev/mcp-toolkit), JWT strategy with a group policy | PASS | PASS | - |
-| [trimrag](https://github.com/Kouzi99/trimrag) 0.1.0, per-document permissions | PASS | PASS | PASS |
+| Server | `audience` | `token` | `access` and `coverage` | `cross_user` |
+| --- | --- | --- | --- | --- |
+| [FastMCP](https://github.com/PrefectHQ/fastmcp) 4.2.12, Keycloak provider, `audience` not set | FAIL | PASS | PASS | - |
+| FastMCP 4.2.12, Keycloak provider, `audience` set | PASS | PASS | PASS | - |
+| [mcp-toolkit](https://github.com/themonk-dev/mcp-toolkit), JWT strategy with a group policy | PASS | PASS | PASS | - |
+| [trimrag](https://github.com/Kouzi99/trimrag) 0.1.0, per-document permissions | PASS | PASS | PASS | PASS |
 
 The FAIL is a documented setting, not a defect: [FastMCP's guide](https://gofastmcp.com/integrations/keycloak) tells you to set `audience` in production. The tester shows whether a deployment did.
 
@@ -129,7 +168,7 @@ The lab uses throwaway passwords and listens on loopback only.
 
 ## Limits
 
-- It tests the calls you list. It doesn't discover tools or guess which ones are sensitive.
+- It tests the calls you list. `coverage` sees only the tools the server lists for your roles, so a tool that is hidden from all of them but still callable goes unnoticed.
 - It supports MCP over Streamable HTTP, not stdio.
 - `audience` needs JWT access tokens, because it compares their issuer, audience and scopes. Opaque tokens give `INCONCLUSIVE`. It can't verify signatures, so use a denied token that works at its own service. Roles and custom permission claims are not compared.
 - A tool that fails for another reason, only for the denied user, looks the same as a refusal. So does an expired opaque token if the server accepts it at first and rejects it inside the tool.

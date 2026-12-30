@@ -7,20 +7,24 @@ the same call works for the allowed token. An outage, a typo or an expired JWT g
 from __future__ import annotations
 
 import asyncio
+import base64
+import json
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Any
 
 import httpx2
-import jwt
 from mcp import Client, MCPError
 from mcp.client.streamable_http import streamable_http_client
+from mcp.types import ListToolsRequest, ListToolsResult, PaginatedRequestParams
 
-from mcp_authz_tester.config import Check, Config
+from mcp_authz_tester.config import Check, Config, Tool
 
 TIMEOUT_S = 30.0  # for one tool call, with connecting and closing
 INVALID_PARAMS = -32602
+CLOCK_SKEW_S = 300  # servers often accept a token for a few minutes after it expires
+NAMES_SHOWN = 20
 
 
 class Verdict(StrEnum):
@@ -36,6 +40,7 @@ class Reply(StrEnum):
     REFUSED = "was refused"
     FORBIDDEN = "got HTTP 403"
     UNAUTHORIZED = "got HTTP 401"
+    TURNED_AWAY = "got HTTP 403 before the tool was called"
     ERROR = "failed"
 
 
@@ -47,7 +52,17 @@ class Result:
 
 
 async def run(config: Config) -> list[Result]:
-    return [Result(check, *await _judge(config, check)) for check in config.checks]
+    results: list[Result] = []
+    for check in config.checks:
+        if check.kind == "token":
+            results += await _judge_tokens(config, check)
+        else:
+            results.append(Result(check, *await _judge(config, check)))
+    if config.tools:
+        results.append(await _judge_coverage(config))
+    for tool in config.tools:
+        results += await _judge_tool(config, tool)
+    return results
 
 
 async def _judge(config: Config, check: Check) -> tuple[Verdict, str]:
@@ -77,25 +92,165 @@ async def _judge(config: Config, check: Check) -> tuple[Verdict, str]:
     return verdict, outcome
 
 
+async def _judge_tokens(config: Config, check: Check) -> list[Result]:
+    """Tokens no server may accept. They carry the claims of a token that works, or none."""
+    allowed = config.tokens[check.allowed]
+    made = {"an altered token": _altered(allowed)}
+    if unsigned := _unsigned(allowed):
+        made["an unsigned token (alg none)"] = unsigned
+    old = f"the expired token {check.denied!r}" if check.denied else None
+    calls: dict[str, str | None] = {"no token": None, **made}
+    if old:
+        calls[old] = config.tokens[check.denied]
+    replies = {name: await _call(config.url, bad, check) for name, bad in calls.items()}
+    control, control_note = await _call(config.url, allowed, check)
+    results = []
+    for name, (reply, note) in replies.items():
+        when = ""
+        if name in made and control is Reply.EXPOSED and _verdict("token", reply) is Verdict.PASS:
+            # Again, now that the server has seen the real token and may have cached its claims.
+            again = await _call(config.url, made[name], check)
+            if _verdict("token", again[0]) is Verdict.FAIL:
+                (reply, note), when = again, " after the real token was used"
+        verdict, detail = _verdict("token", reply), f"the call with {name} {reply}{note}{when}"
+        if name == old and not _long_expired(config.tokens[check.denied]):
+            verdict = Verdict.INCONCLUSIVE
+            detail = f"{name} is not a JWT that expired over {CLOCK_SKEW_S // 60} minutes ago"
+        elif verdict is Verdict.PASS and control is not Reply.EXPOSED:
+            verdict = Verdict.INCONCLUSIVE
+            detail = f"the call with the allowed token {check.allowed!r} {control}{control_note}"
+        elif (
+            name == old
+            and verdict is Verdict.PASS
+            and _differs(allowed, config.tokens[check.denied])
+        ):
+            verdict = Verdict.INCONCLUSIVE
+            detail += ", but its key, issuer, audience or scopes differ from the allowed token's"
+        results.append(Result(replace(check, denied=name), verdict, detail))
+    return results
+
+
+async def _judge_tool(config: Config, tool: Tool) -> list[Result]:
+    """Call the tool once as every role, the roles that must be refused first."""
+    if tool.marker is None:
+        return []
+    results, worked = [], False
+    refused = [role for role in config.roles if role not in tool.allow]
+    for role in (*refused, *tool.allow):
+        check = Check("access", tool.name, tool.allow[0], role, tool.marker, tool.args, tool.line)
+        reply, note = await _call(config.url, config.tokens[role], check)
+        if role in tool.allow:
+            worked |= reply is Reply.EXPOSED
+            verdict = Verdict.PASS if reply is Reply.EXPOSED else Verdict.INCONCLUSIVE
+            detail = f"{role!r} is allowed, and the call {reply}{note}"
+        else:
+            verdict = _verdict("access", reply)
+            detail = f"{role!r} is not allowed, and the call {reply}{note}"
+            if verdict is Verdict.PASS and _not_live(config.tokens[role]):
+                verdict = Verdict.INCONCLUSIVE
+                detail += ", but its token has expired or is not valid yet"
+        results.append(Result(check, verdict, detail))
+    if worked:
+        return results
+    return [
+        replace(r, verdict=Verdict.INCONCLUSIVE, detail=f"{r.detail}, but no allowed call worked")
+        if r.verdict is Verdict.PASS
+        else r
+        for r in results
+    ]
+
+
+async def _judge_coverage(config: Config) -> Result:
+    """Does the policy name every tool the roles can see?"""
+    check = Check("coverage", "tools/list", "", "", "", line=config.tools[0].line)
+    offered: set[str] = set()
+    failed = []
+    for role in config.roles:
+        names, complete = await _tool_names(config.url, config.tokens[role])
+        offered |= names
+        if not complete:
+            failed.append(role)
+    listed = {tool.name for tool in config.tools}
+    if extra := sorted(offered - listed):
+        names = _show(extra, config)
+        return Result(check, Verdict.FAIL, f"the policy does not list {len(extra)}: {names}")
+    if failed:
+        return Result(check, Verdict.INCONCLUSIVE, f"no full list of tools for {_show(failed)}")
+    if missing := sorted(listed - offered):
+        detail = f"the server offers none of the roles these tools: {_show(missing)}"
+        return Result(check, Verdict.INCONCLUSIVE, detail)
+    refusals = sum(len(config.roles) - len(t.allow) for t in config.tools if t.marker is not None)
+    detail = f"the policy lists every tool offered to its roles ({len(offered)})"
+    detail += f" and tests {refusals} refusal{'' if refusals == 1 else 's'}"
+    if untested := [tool.name for tool in config.tools if tool.marker is None]:
+        detail += f". Listed as untested: {_show(untested)}"
+    return Result(check, Verdict.PASS, detail)
+
+
+async def _tool_names(url: str, token: str) -> tuple[set[str], bool]:
+    """The tools the server lists for this token, and whether the list is complete."""
+    names: set[str] = set()
+    try:
+        async with (
+            asyncio.timeout(TIMEOUT_S),
+            _http(token) as http,
+            Client(
+                streamable_http_client(url, http_client=http), read_timeout_seconds=TIMEOUT_S
+            ) as client,
+        ):
+            cursor, seen = None, set()
+            while cursor not in seen:  # a server that repeats itself never completes its list
+                seen.add(cursor)
+                # Not client.list_tools, which drops tools with an annotation it can't use.
+                request = ListToolsRequest(params=PaginatedRequestParams(cursor=cursor))
+                page = await client.session.send_request(request, ListToolsResult)
+                names |= {tool.name for tool in page.tools}
+                cursor = page.next_cursor
+                if cursor is None:
+                    return names, True
+    except Exception:  # noqa: BLE001, S110 - an incomplete list is reported as one
+        pass
+    return names, False
+
+
+def _show(names: list[str], config: Config | None = None) -> str:
+    """Names for the report. Those from the server may be hostile, or repeat a token."""
+    secrets = config.tokens.values() if config else ()
+    shown = [
+        "(hidden: it holds a token)" if any(s in name for s in secrets) else ascii(name[:100])
+        for name in names[:NAMES_SHOWN]
+    ]
+    return ", ".join(shown) + (", ..." if len(names) > NAMES_SHOWN else "")
+
+
 def _verdict(kind: str, reply: Reply) -> Verdict:
     """What the reply to the denied token proves."""
     if reply in (Reply.EXPOSED, Reply.LEAKED):
         return Verdict.FAIL
     if reply is Reply.ERROR:
         return Verdict.INCONCLUSIVE
+    if kind == "token":  # it differs from a working token only in what makes it bad
+        return Verdict.INCONCLUSIVE if reply is Reply.EMPTY else Verdict.PASS
+    if reply is Reply.TURNED_AWAY:  # the token never worked, so nothing was tested
+        return Verdict.INCONCLUSIVE
     if kind == "audience":  # the server must reject the token itself, not only this call
         if reply is Reply.EMPTY:
             return Verdict.FAIL
         # A 403 means the token was accepted but lacks a permission.
         return Verdict.PASS if reply is Reply.UNAUTHORIZED else Verdict.INCONCLUSIVE
-    if reply is Reply.UNAUTHORIZED:  # the token never worked, so nothing was tested
+    if reply is Reply.UNAUTHORIZED:
         return Verdict.INCONCLUSIVE
-    if reply is Reply.EMPTY and kind == "scope":  # the call may have taken effect
+    if reply is Reply.EMPTY and kind in ("scope", "access"):  # the call may have taken effect
         return Verdict.INCONCLUSIVE
     return Verdict.PASS
 
 
-async def _call(url: str, token: str, check: Check) -> tuple[Reply, str]:
+def _http(token: str | None, hooks: dict[str, Any] | None = None) -> httpx2.AsyncClient:
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    return httpx2.AsyncClient(headers=headers, timeout=TIMEOUT_S, event_hooks=hooks)
+
+
+async def _call(url: str, token: str | None, check: Check) -> tuple[Reply, str]:
     """What the server did with one tool call. The note never holds response text."""
     connecting = called = 0  # HTTP status of the newest reply before, and to, the tool call
     connected = False
@@ -113,11 +268,7 @@ async def _call(url: str, token: str, check: Check) -> tuple[Reply, str]:
     try:
         async with (
             asyncio.timeout(TIMEOUT_S),  # the client's own timeouts restart with every byte
-            httpx2.AsyncClient(
-                headers={"Authorization": f"Bearer {token}"},
-                timeout=TIMEOUT_S,
-                event_hooks={"response": [record]},
-            ) as http,
+            _http(token, {"response": [record]}) as http,
             Client(
                 streamable_http_client(url, http_client=http),
                 read_timeout_seconds=TIMEOUT_S,
@@ -136,6 +287,8 @@ async def _call(url: str, token: str, check: Check) -> tuple[Reply, str]:
                 return Reply.ERROR, f" during the tool call ({type(e).__name__})"
             if connecting == 401:
                 return Reply.UNAUTHORIZED, ""
+            if connecting == 403:
+                return Reply.TURNED_AWAY, ""
             http_status = f"HTTP {connecting}, " if connecting >= 400 else ""
             return Reply.ERROR, f" before the tool was called ({http_status}{type(e).__name__})"
     return outcome or (Reply.ERROR, "")
@@ -187,14 +340,30 @@ def _text(value: Any) -> str:
     return "\n".join(found)
 
 
-def _claims(token: str) -> dict[str, Any] | None:
-    """The claims of a JWT, unverified: they only describe the operator's own test tokens."""
-    try:
-        # Nothing is granted on these claims, and the tester has no key to verify them with.
-        # nosemgrep: python.jwt.security.unverified-jwt-decode.unverified-jwt-decode
-        return jwt.decode(token, options={"verify_signature": False})
-    except jwt.InvalidTokenError:
+def _decode(token: str) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """A JWT's header and claims, or None for any other token.
+
+    Unverified: they only describe the operator's own test tokens, and the tester has no key.
+    A JWT library would reject unusual headers, and the token would then pass for an opaque one.
+    """
+    parts = token.split(".")
+    if len(parts) != 3:
         return None
+    try:
+        header, claims = (
+            json.loads(
+                base64.urlsafe_b64decode(part.rstrip("=") + "=" * (-len(part.rstrip("=")) % 4))
+            )
+            for part in parts[:2]
+        )
+    except (ValueError, RecursionError):
+        return None
+    return (header, claims) if isinstance(header, dict) and isinstance(claims, dict) else None
+
+
+def _claims(token: str) -> dict[str, Any] | None:
+    decoded = _decode(token)
+    return decoded[1] if decoded else None
 
 
 def _not_live(token: str) -> bool:
@@ -202,6 +371,43 @@ def _not_live(token: str) -> bool:
     exp, nbf = claims.get("exp"), claims.get("nbf")
     return (isinstance(exp, int | float) and exp <= now) or (
         isinstance(nbf, int | float) and nbf > now
+    )
+
+
+def _altered(token: str) -> str:
+    """The token with one character changed: in the signature, if it is a JWT."""
+    start = token.rfind(".") + 1 if _claims(token) is not None else 0
+    if start == len(token):  # an unsigned token
+        return f"{token}AAAA"
+    middle = (start + len(token)) // 2
+    return token[:middle] + ("A" if token[middle] != "A" else "B") + token[middle + 1 :]
+
+
+def _unsigned(token: str) -> str | None:
+    """The same token with the algorithm "none" and no signature, or None if it is not a JWT."""
+    decoded = _decode(token)
+    if decoded is None:
+        return None
+    # The rest of the header stays, or the server could refuse the token for a missing key ID.
+    header = json.dumps({**decoded[0], "alg": "none"}, separators=(",", ":")).encode()
+    encoded = base64.urlsafe_b64encode(header).rstrip(b"=").decode()
+    return f"{encoded}.{token.split('.')[1]}."
+
+
+def _long_expired(token: str) -> bool:
+    exp = (_claims(token) or {}).get("exp")
+    return isinstance(exp, int | float) and exp <= time.time() - CLOCK_SKEW_S
+
+
+def _differs(allowed: str, expired: str) -> bool:
+    """Could the server refuse the expired token for more than its age?"""
+    (head, good), (old_head, old) = _decode(allowed) or ({}, {}), _decode(expired) or ({}, {})
+    missing = [aud for aud in _audiences(good) if aud not in _audiences(old)]
+    return bool(
+        missing
+        or head.get("kid") != old_head.get("kid")
+        or good.get("iss") != old.get("iss")
+        or _missing_scopes(allowed, expired)
     )
 
 

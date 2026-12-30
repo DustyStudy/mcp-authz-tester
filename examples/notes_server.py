@@ -1,7 +1,8 @@
 """A small OAuth-protected MCP server for the demo and the tests.
 
 Run it correct, or with planted flaws: ``audience`` accepts tokens issued for other services,
-``scope`` skips the write check, ``cross_user`` returns any user's note. Local use only.
+``scope`` skips the write check, ``cross_user`` returns any user's note, ``signature`` trusts any
+token's claims, ``new_tool`` adds a tool the policy does not list. Local use only.
 """
 
 from __future__ import annotations
@@ -22,7 +23,7 @@ from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import AnyHttpUrl
 
-FLAWS = ("audience", "scope", "cross_user")
+FLAWS = ("audience", "scope", "cross_user", "signature", "new_tool")
 ISSUER = "https://issuer.example.com"
 AUDIENCE = "notes-api"
 KEY = ec.generate_private_key(ec.SECP384R1())  # new for every run
@@ -36,8 +37,8 @@ def mint(user: str, scope: str, audience: str = AUDIENCE, ttl: int = 300) -> str
 
 
 class Verifier(TokenVerifier):
-    def __init__(self, check_audience: bool, resource: str) -> None:
-        self.check_audience, self.resource = check_audience, resource
+    def __init__(self, flaws: Collection[str], resource: str) -> None:
+        self.flaws, self.resource = flaws, resource
 
     async def verify_token(self, token: str) -> AccessToken | None:
         try:
@@ -47,7 +48,12 @@ class Verifier(TokenVerifier):
                 algorithms=["ES384"],
                 audience=AUDIENCE,
                 issuer=ISSUER,
-                options={"verify_aud": self.check_audience, "require": ["exp", "sub"]},
+                options={
+                    "verify_signature": "signature" not in self.flaws,
+                    "verify_aud": "audience" not in self.flaws,
+                    "verify_exp": True,
+                    "require": ["exp", "sub"],
+                },
             )
         except jwt.InvalidTokenError:
             return None
@@ -65,7 +71,7 @@ def build(url: str, flaws: Collection[str]) -> MCPServer:
     server = MCPServer(
         "Notes",
         log_level="CRITICAL",
-        token_verifier=Verifier("audience" not in flaws, url),
+        token_verifier=Verifier(flaws, url),
         auth=AuthSettings(
             issuer_url=AnyHttpUrl(ISSUER),
             resource_server_url=AnyHttpUrl(url),
@@ -88,6 +94,13 @@ def build(url: str, flaws: Collection[str]) -> MCPServer:
         if "notes:write" not in get_access_token().scopes and "scope" not in flaws:
             raise ToolError("Adding a note needs the notes:write scope.")
         return "Note added"
+
+    if "new_tool" in flaws:
+
+        @server.tool()
+        def export_notes() -> str:
+            """Return every note."""
+            return "\n".join(text for _, text in NOTES.values())
 
     return server
 

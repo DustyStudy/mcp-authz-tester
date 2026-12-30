@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from importlib.metadata import version
 from pathlib import PurePath
 from typing import Any
@@ -15,6 +17,9 @@ RULES = {
     "audience": ("Token audience check did not pass", "8.1", "cwe-863"),
     "scope": ("Tool scope check did not pass", "8.1", "cwe-862"),
     "cross_user": ("Per-user access check did not pass", "7.5", "cwe-639"),
+    "token": ("Bad-token check did not pass", "9.1", "cwe-287"),
+    "access": ("Access policy check did not pass", "8.1", "cwe-862"),
+    "coverage": ("The access policy does not cover every tool", "5.3", "cwe-862"),
 }
 
 
@@ -55,7 +60,14 @@ def _rule(rule_id: str, rule: tuple[str, str, str]) -> dict[str, Any]:
 def _result(result: Result, config: PurePath) -> dict[str, Any]:
     failed = result.verdict is Verdict.FAIL
     check = result.check
+    # Several results can share one line, and an alert should survive edits above that line.
+    identity = json.dumps(
+        [check.kind, check.tool, check.args, check.allowed, check.denied], default=str
+    )
     return {
+        "partialFingerprints": {
+            "primaryLocationLineHash": hashlib.sha256(identity.encode()).hexdigest()
+        },
         "ruleId": check.kind,
         "level": "error" if failed else "warning",
         "message": {
