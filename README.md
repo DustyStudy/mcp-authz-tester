@@ -4,7 +4,7 @@
 
 Signing users in is only half of MCP security. The server must also reject tokens issued for other services, enforce scopes on each tool, and keep one user out of another's data. This command-line tool makes those calls against your running server with your own test tokens and tells you which ones got through. It is for teams that run an MCP server behind OAuth.
 
-[Quick start](#quick-start) · [Test your server](#test-your-server) · [Results](#results) · [Limits](#limits)
+[Quick start](#quick-start) · [Test your server](#test-your-server) · [Results](#results) · [Tested with](#tested-with) · [Limits](#limits)
 
 ## Quick start
 
@@ -41,7 +41,7 @@ FAIL          cross_user  read_note: the call with the denied token 'bob' return
 | `scope` | Can a user call a tool that needs a scope they don't have? | ASI02:2026, ASI03:2026 |
 | `cross_user` | Can one user read another user's data by asking for it? | ASI03:2026, LLM02:2026 |
 
-Every check makes the same tool call twice: once with a token that should work, then with one that should be refused.
+Every check makes the same tool call twice: first with a token that should be refused, then with one that should work. The second call proves the refusal was about access and not a typo or an outage. Going second also means a one-time action, such as an approval, is still available when the denied token tries it.
 
 ## Test your server
 
@@ -67,6 +67,29 @@ mcp-authz-tester authz.toml
 | `INCONCLUSIVE` | The check proved nothing: the allowed call didn't work, a token had expired, the server returned an error, or the tokens don't fit the check. |
 
 The exit code is 0 when every check passes, 1 when any fails, and 2 when any is inconclusive or the config is unusable, so a CI job never goes green on a check that didn't run.
+
+## Tested with
+
+The [lab](lab) runs Keycloak and three open-source MCP servers in Docker and tests each with tokens Keycloak issued:
+
+| Server | `audience` | `scope` | `cross_user` |
+| --- | --- | --- | --- |
+| [FastMCP](https://github.com/PrefectHQ/fastmcp) 4.2.12, Keycloak provider, `audience` not set | FAIL | PASS | - |
+| FastMCP 4.2.12, Keycloak provider, `audience` set | PASS | PASS | - |
+| [mcp-toolkit](https://github.com/themonk-dev/mcp-toolkit), JWT strategy with a group policy | PASS | PASS | - |
+| [trimrag](https://github.com/Kouzi99/trimrag) 0.1.0, per-document permissions | PASS | PASS | PASS |
+
+The FAIL is a documented setting, not a defect: [FastMCP's guide](https://gofastmcp.com/integrations/keycloak) tells you to set `audience` in production. The tester shows whether a deployment did.
+
+Each result covers only the calls in [`lab/run.py`](lab/run.py), on the pinned versions. To run it, with Docker and the package installed:
+
+```bash
+docker compose -f lab/compose.yaml up -d --build
+python lab/run.py
+docker compose -f lab/compose.yaml down -v
+```
+
+The lab uses throwaway passwords and listens on loopback only.
 
 ## Limits
 

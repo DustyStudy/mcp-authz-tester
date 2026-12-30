@@ -1,4 +1,4 @@
-"""Run each check: the allowed call must work, then the denied one must be refused.
+"""Run each check: the denied call must be refused, then the allowed one must work.
 
 A refusal only counts when the same call works for the allowed token and the denied token is
 live, so an outage, a typo or an expired token gives INCONCLUSIVE instead of a false PASS.
@@ -53,17 +53,21 @@ async def _judge(config: Config, check: Check) -> tuple[Verdict, str]:
     if check.kind == "audience" and (problem := _audience_problem(config, allowed, denied)):
         return Verdict.INCONCLUSIVE, problem
 
+    # The denied call goes first: a one-time action such as an approval would be used up by the
+    # allowed call, and the denied one would then fail for the wrong reason.
+    reply, note = await _call(config.url, denied, check)
+    outcome = f"the call with the denied token {check.denied!r} {reply}{note}"
+    verdict = _verdict(check.kind, reply)
+    if verdict is not Verdict.PASS:
+        return verdict, outcome
+    if _expired(denied):
+        return Verdict.INCONCLUSIVE, f"{outcome}, but that token has expired"
     control, note = await _call(config.url, allowed, check)
     if control is not Reply.EXPOSED:
         return (
             Verdict.INCONCLUSIVE,
             f"the call with the allowed token {check.allowed!r} {control}{note}",
         )
-    reply, note = await _call(config.url, denied, check)
-    outcome = f"the call with the denied token {check.denied!r} {reply}{note}"
-    verdict = _verdict(check.kind, reply)
-    if verdict is Verdict.PASS and _expired(denied):
-        return Verdict.INCONCLUSIVE, f"{outcome}, but that token has expired"
     return verdict, outcome
 
 
