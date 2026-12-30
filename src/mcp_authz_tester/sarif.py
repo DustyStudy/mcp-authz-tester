@@ -9,12 +9,12 @@ from typing import Any
 from mcp_authz_tester.checks import Result, Verdict
 
 HELP = "https://github.com/DustyStudy/mcp-authz-tester#what-it-checks"
-# id: (title, security severity, CWE)
+# id: (title, security severity, CWE). An inconclusive check keeps its rule, so that an outage
+# does not close the alert of an earlier failure.
 RULES = {
-    "audience": ("Server accepts a token issued for another service", "8.1", "cwe-863"),
-    "scope": ("Tool can be called without the scope it needs", "8.1", "cwe-862"),
-    "cross_user": ("One user can read another user's data", "7.5", "cwe-639"),
-    "inconclusive": ("Authorization check proved nothing", None, None),
+    "audience": ("Token audience check did not pass", "8.1", "cwe-863"),
+    "scope": ("Tool scope check did not pass", "8.1", "cwe-862"),
+    "cross_user": ("Per-user access check did not pass", "7.5", "cwe-639"),
 }
 
 
@@ -39,22 +39,28 @@ def to_sarif(results: list[Result], config: PurePath) -> dict[str, Any]:
     }
 
 
-def _rule(rule_id: str, rule: tuple[str, str | None, str | None]) -> dict[str, Any]:
+def _rule(rule_id: str, rule: tuple[str, str, str]) -> dict[str, Any]:
     title, severity, cwe = rule
-    out = {"id": rule_id, "shortDescription": {"text": title}, "helpUri": HELP}
-    if severity:
-        tags = ["security", f"external/cwe/{cwe}"]
-        out["properties"] = {"tags": tags, "security-severity": severity}
-    return out
+    return {
+        "id": rule_id,
+        "shortDescription": {"text": title},
+        "helpUri": HELP,
+        "properties": {
+            "tags": ["security", f"external/cwe/{cwe}"],
+            "security-severity": severity,
+        },
+    }
 
 
 def _result(result: Result, config: PurePath) -> dict[str, Any]:
     failed = result.verdict is Verdict.FAIL
     check = result.check
     return {
-        "ruleId": check.kind if failed else "inconclusive",
+        "ruleId": check.kind,
         "level": "error" if failed else "warning",
-        "message": {"text": f"{check.kind} check on {check.tool}: {result.detail}."},
+        "message": {
+            "text": f"{result.verdict}: {check.kind} check on {check.tool}: {result.detail}."
+        },
         "locations": [
             {
                 "physicalLocation": {

@@ -5,12 +5,15 @@ branding:
   icon: lock
   color: blue
 
-# The checkout is not trusted: Python runs with -I, and the install runs in runner.temp, so no
-# module is loaded from the repository's folder.
+# The config decides which variables are sent to which server, so it must come from trusted code.
+# Nothing else in the checkout is trusted: Python runs with -I, and the install runs in
+# runner.temp, so no module is loaded from the repository's folder.
 
 inputs:
   config:
-    description: Config file, relative to the repository root. It names the server and the checks.
+    description: >-
+      Config file, relative to the repository root. It decides where your
+      tokens are sent, so never test a pull request's copy of it with real tokens.
     default: authz.toml
   upload-sarif:
     description: >-

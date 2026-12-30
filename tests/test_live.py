@@ -81,3 +81,28 @@ marker = "budget"
     out = "".join(capsys.readouterr())
     assert "1 pass" in out
     assert not any(token in out for token in correct.tokens.values())
+
+
+@pytest.mark.parametrize(
+    ("scope", "expected"),
+    [("billing:read", Verdict.INCONCLUSIVE), ("notes:read billing:read", Verdict.FAIL)],
+)
+def test_scopes_cannot_hide_a_missing_audience_check(scope, expected):
+    with serve(["audience"]) as url:
+        config = demo.config(url)
+        other = mint("alice", scope, audience="billing-api")
+        config = replace(config, tokens={**config.tokens, "alice_billing": other})
+        assert verdicts(config)["audience"] is expected
+
+
+def test_refusal_that_may_be_about_scopes_is_inconclusive(correct):
+    other = mint("alice", "billing:read", audience="billing-api")
+    config = replace(correct, tokens={**correct.tokens, "alice_billing": other})
+    assert verdicts(config)["audience"] is Verdict.INCONCLUSIVE
+
+
+def test_server_name_is_not_returned_data(correct):
+    """Servers on the 2026-07-28 protocol put their name in every result."""
+    named = replace(correct, checks=tuple(replace(c, marker="Notes") for c in correct.checks))
+    got = verdicts(named)
+    assert got["scope"] is got["cross_user"] is Verdict.INCONCLUSIVE

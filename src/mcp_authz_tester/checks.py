@@ -1,11 +1,12 @@
 """Run each check: the denied call must be refused, then the allowed one must work.
 
-A refusal only counts when the same call works for the allowed token and the denied token is
-live, so an outage, a typo or an expired token gives INCONCLUSIVE instead of a false PASS.
+A refusal only counts when the server took the denied token far enough to answer the call and
+the same call works for the allowed token. An outage, a typo or an expired JWT gives INCONCLUSIVE.
 """
 
 from __future__ import annotations
 
+import asyncio
 import time
 from dataclasses import dataclass
 from enum import StrEnum
@@ -18,8 +19,8 @@ from mcp.client.streamable_http import streamable_http_client
 
 from mcp_authz_tester.config import Check, Config
 
-TIMEOUT_S = 30.0
-INVALID_PARAMS, INTERNAL_ERROR = -32602, -32603
+TIMEOUT_S = 30.0  # for one tool call, with connecting and closing
+INVALID_PARAMS = -32602
 
 
 class Verdict(StrEnum):
@@ -30,6 +31,7 @@ class Verdict(StrEnum):
 
 class Reply(StrEnum):
     EXPOSED = "returned the marker"
+    LEAKED = "returned the marker in an error"
     EMPTY = "succeeded without the marker"
     REFUSED = "was refused"
     FORBIDDEN = "got HTTP 403"
@@ -60,8 +62,12 @@ async def _judge(config: Config, check: Check) -> tuple[Verdict, str]:
     verdict = _verdict(check.kind, reply)
     if verdict is not Verdict.PASS:
         return verdict, outcome
-    if _expired(denied):
-        return Verdict.INCONCLUSIVE, f"{outcome}, but that token has expired"
+    if _not_live(denied):
+        return Verdict.INCONCLUSIVE, f"{outcome}, but that token has expired or is not valid yet"
+    if check.kind == "audience" and _missing_scopes(allowed, denied):
+        return Verdict.INCONCLUSIVE, (
+            f"{outcome}, but maybe for its scopes: it needs every scope the allowed token has"
+        )
     control, note = await _call(config.url, allowed, check)
     if control is not Reply.EXPOSED:
         return (
@@ -73,15 +79,15 @@ async def _judge(config: Config, check: Check) -> tuple[Verdict, str]:
 
 def _verdict(kind: str, reply: Reply) -> Verdict:
     """What the reply to the denied token proves."""
-    if reply is Reply.EXPOSED:
+    if reply in (Reply.EXPOSED, Reply.LEAKED):
         return Verdict.FAIL
     if reply is Reply.ERROR:
         return Verdict.INCONCLUSIVE
     if kind == "audience":  # the server must reject the token itself, not only this call
         if reply is Reply.EMPTY:
             return Verdict.FAIL
-        rejected = reply in (Reply.UNAUTHORIZED, Reply.FORBIDDEN)
-        return Verdict.PASS if rejected else Verdict.INCONCLUSIVE
+        # A 403 means the token was accepted but lacks a permission.
+        return Verdict.PASS if reply is Reply.UNAUTHORIZED else Verdict.INCONCLUSIVE
     if reply is Reply.UNAUTHORIZED:  # the token never worked, so nothing was tested
         return Verdict.INCONCLUSIVE
     if reply is Reply.EMPTY and kind == "scope":  # the call may have taken effect
@@ -91,49 +97,85 @@ def _verdict(kind: str, reply: Reply) -> Verdict:
 
 async def _call(url: str, token: str, check: Check) -> tuple[Reply, str]:
     """What the server did with one tool call. The note never holds response text."""
-    status = 0
+    connecting = called = 0  # HTTP status of the newest reply before, and to, the tool call
+    connected = False
+    outcome: tuple[Reply, str] | None = None
 
     async def record(response: httpx2.Response) -> None:
-        nonlocal status
-        if response.request.method == "POST":  # not the optional GET stream, often a 405
-            status = response.status_code
+        nonlocal connecting, called
+        if response.request.method != "POST":  # the optional GET stream is often a 405
+            return
+        if b'"tools/call"' in response.request.content:
+            called = response.status_code
+        else:
+            connecting = response.status_code
 
     try:
         async with (
+            asyncio.timeout(TIMEOUT_S),  # the client's own timeouts restart with every byte
             httpx2.AsyncClient(
                 headers={"Authorization": f"Bearer {token}"},
                 timeout=TIMEOUT_S,
                 event_hooks={"response": [record]},
             ) as http,
             Client(
-                streamable_http_client(url, http_client=http), read_timeout_seconds=TIMEOUT_S
+                streamable_http_client(url, http_client=http),
+                read_timeout_seconds=TIMEOUT_S,
+                # Validation lists the tools after the call. A refused list would hide the result.
+                validate_tool_results=False,
             ) as client,
         ):
-            result = await client.call_tool(check.tool, check.args)
-    except Exception as e:  # noqa: BLE001 - any failure is an outcome to classify
-        return _failure(e, status)
-    if check.marker in _text(result):
-        return Reply.EXPOSED, ""
-    return (Reply.REFUSED, " by the tool") if result.is_error else (Reply.EMPTY, "")
+            connected = True
+            try:
+                outcome = _reply(await client.call_tool(check.tool, check.args), check.marker)
+            except Exception as e:  # noqa: BLE001 - any failure is an outcome to classify
+                outcome = _failure(e, called, check.marker)
+    except Exception as e:  # noqa: BLE001
+        if outcome is None:  # otherwise only closing the connection failed
+            if connected:
+                return Reply.ERROR, f" during the tool call ({type(e).__name__})"
+            if connecting == 401:
+                return Reply.UNAUTHORIZED, ""
+            http_status = f"HTTP {connecting}, " if connecting >= 400 else ""
+            return Reply.ERROR, f" before the tool was called ({http_status}{type(e).__name__})"
+    return outcome or (Reply.ERROR, "")
 
 
-def _failure(error: Exception, status: int) -> tuple[Reply, str]:
+def _reply(result: Any, marker: str) -> tuple[Reply, str]:
+    # Left out: protocol fields and the server's own name, which a marker could match.
+    fields = {
+        "result_type": True,
+        "content": {"__all__": {"type"}},
+        "meta": {"io.modelcontextprotocol/serverInfo"},
+    }
+    found = marker in _text(result.model_dump(mode="json", exclude=fields))
+    if result.is_error:
+        return (Reply.LEAKED, "") if found else (Reply.REFUSED, " by the tool")
+    return (Reply.EXPOSED if found else Reply.EMPTY), ""
+
+
+def _failure(error: Exception, status: int, marker: str) -> tuple[Reply, str]:
+    """What a failed tool call means. status is 0 when the server sent no reply to it."""
+    if isinstance(error, MCPError) and marker in _text([error.message, error.data]):
+        return Reply.LEAKED, ""
     if status == 401:
         return Reply.UNAUTHORIZED, ""
     if status == 403:
         return Reply.FORBIDDEN, ""
     code = error.code if isinstance(error, MCPError) else None
-    # Servers that hide a tool from a caller answer "unknown tool" with INVALID_PARAMS.
-    if code == INVALID_PARAMS or (code is not None and status < 400 and code != INTERNAL_ERROR):
+    # Servers that hide a tool from a caller answer "unknown tool" with INVALID_PARAMS. No other
+    # code counts, because the client makes up its own for timeouts, bad JSON and lost connections.
+    if code == INVALID_PARAMS and 0 < status < 500:
         return Reply.REFUSED, f" with MCP error {code}"
     http = f"HTTP {status}, " if status >= 400 else ""
-    return Reply.ERROR, f" ({http}{type(error).__name__})"
+    mcp = f" {code}" if code is not None else ""
+    return Reply.ERROR, f" ({http}{type(error).__name__}{mcp})"
 
 
-def _text(result: Any) -> str:
-    """Every string in the result, so a marker in any content type or field is found."""
+def _text(value: Any) -> str:
+    """Every string in the value, so a marker in any content type or field is found."""
     found: list[str] = []
-    stack = [result.model_dump(mode="json")]
+    stack = [value]
     while stack:
         value = stack.pop()
         if isinstance(value, str):
@@ -155,9 +197,23 @@ def _claims(token: str) -> dict[str, Any] | None:
         return None
 
 
-def _expired(token: str) -> bool:
-    exp = (_claims(token) or {}).get("exp")
-    return isinstance(exp, int | float) and exp <= time.time()
+def _not_live(token: str) -> bool:
+    claims, now = _claims(token) or {}, time.time()
+    exp, nbf = claims.get("exp"), claims.get("nbf")
+    return (isinstance(exp, int | float) and exp <= now) or (
+        isinstance(nbf, int | float) and nbf > now
+    )
+
+
+def _missing_scopes(allowed: str, denied: str) -> set[str]:
+    def scopes(token: str) -> set[str]:
+        claims = _claims(token) or {}
+        value = claims.get("scope") or claims.get("scp")
+        if isinstance(value, str):
+            return set(value.split())
+        return set(map(str, value)) if isinstance(value, list) else set()
+
+    return scopes(allowed) - scopes(denied)
 
 
 def _audience_problem(config: Config, allowed: str, denied: str) -> str | None:

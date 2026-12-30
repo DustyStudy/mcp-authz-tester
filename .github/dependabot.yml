@@ -1,4 +1,5 @@
 version: 2
+# lab/ is left out: its versions are the ones the README reports results for.
 updates:
   # Keeps the SHA pins in ci.yml current (security-scan and sast callers).
   - package-ecosystem: "github-actions"

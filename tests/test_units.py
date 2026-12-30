@@ -1,5 +1,6 @@
 import asyncio
 
+import jwt
 import pytest
 from mcp import MCPError
 
@@ -14,9 +15,10 @@ P, F, I = Verdict.PASS, Verdict.FAIL, Verdict.INCONCLUSIVE  # noqa: E741
     ("reply", "audience", "scope", "cross_user"),
     [
         (Reply.EXPOSED, F, F, F),
+        (Reply.LEAKED, F, F, F),
         (Reply.EMPTY, F, I, P),
         (Reply.REFUSED, I, P, P),
-        (Reply.FORBIDDEN, P, P, P),
+        (Reply.FORBIDDEN, I, P, P),
         (Reply.UNAUTHORIZED, P, I, I),
         (Reply.ERROR, I, I, I),
     ],
@@ -33,15 +35,19 @@ def test_verdict_table(reply, audience, scope, cross_user):
         (RuntimeError(), 403, Reply.FORBIDDEN),
         (MCPError(-32602, "x"), 200, Reply.REFUSED),
         (MCPError(-32602, "x"), 400, Reply.REFUSED),
-        (MCPError(-32001, "x"), 200, Reply.REFUSED),
+        (MCPError(-32602, "x"), 0, Reply.ERROR),  # made up by the client
+        (MCPError(-32001, "x"), 200, Reply.ERROR),
+        (MCPError(-32000, "x"), 200, Reply.ERROR),
+        (MCPError(-32602, "note: marker"), 200, Reply.LEAKED),
         (MCPError(-32603, "x"), 200, Reply.ERROR),
+        (MCPError(-32602, "x"), 500, Reply.ERROR),
         (MCPError(-32001, "x"), 429, Reply.ERROR),
         (RuntimeError(), 503, Reply.ERROR),
         (TimeoutError(), 200, Reply.ERROR),
     ],
 )
 def test_failures_are_classified(error, status, reply):
-    assert _failure(error, status)[0] is reply
+    assert _failure(error, status, "marker")[0] is reply
 
 
 @pytest.mark.parametrize(("found", "code"), [([P], 0), ([P, I], 2), ([P, I, F], 1)])
@@ -88,11 +94,22 @@ def test_good_config_loads_and_hides_tokens(write):
     [
         ('kind = "scope"', 'kind = "audience"', "top-level audience"),
         ('kind = "scope"', 'kind = "other"', "kind must be"),
-        ('tool = "t"', 'tool = "t"\ntol = "x"', "unknown key tol"),
-        ('denied = "b"', 'denied = "c"', "no token named"),
+        ('tool = "t"', 'tool = "t"\ntol = "x"', "unknown key 'tol'"),
+        ('denied = "b"', 'denied = "pasted-secret-value"', "must be names from"),
+        ('tool = "t"', 'tool = "well-done"', "tool name"),
+        ('tool = "t"', 'tool = "t\\n::error::x"', "line breaks"),
+        ("https://", "https://user:pw@", "without a user name"),
+        ("https://mcp.example.com", "http://[::1", "url must be"),
+        ('marker = "done"', "x = " + "[" * 5000, "cannot read"),
         ('denied = "b"', 'denied = "a"', "same token"),
         ('marker = "done"', 'marker = "done"\nargs = { x = "done" }', "marker must not"),
         ('marker = "done"', "", "marker must be"),
+        ('marker = "done"', "marker = 'a \"b\"'\nargs = { x = 'a \"b\"' }", "marker must not"),
+        (
+            'marker = "done"',
+            'marker = "done"\nargs.' + ".".join("a" * 3000) + " = 1",
+            "nested|cannot read",
+        ),
         ("https://", "ftp://", "url must be"),
         ('"TOKEN_B"', '"pasted-secret-value"', "not set"),
     ],
@@ -123,3 +140,19 @@ def test_line_numbers_fall_back_when_checks_are_an_inline_array(write):
         '[tokens]\na = "TOKEN_A"\nb = "TOKEN_B"\n'
     )
     assert load(write(head + inline)).checks[0].line == 1
+
+
+@pytest.mark.parametrize(
+    ("allowed", "denied", "missing"),
+    [
+        ({"scope": "r w"}, {"scope": "r"}, {"w"}),
+        ({"scope": "", "scp": "r w"}, {"scp": ["r"]}, {"w"}),
+        ({"scp": ["r"]}, {"scope": "r x"}, set()),
+        ({"scope": 7}, {}, set()),
+    ],
+)
+def test_missing_scopes(allowed, denied, missing):
+    def token(claims):
+        return jwt.encode(claims, "k" * 32, algorithm="HS256")
+
+    assert checks._missing_scopes(token(allowed), token(denied)) == missing
