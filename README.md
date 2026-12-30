@@ -8,7 +8,7 @@
 
 Signing users in is only half of MCP security. The server must also reject tokens issued for other services, enforce scopes on each tool, and keep one user out of another's data. This command-line tool makes those calls against your running server with your own test tokens and tells you which ones got through. It is for teams that run an MCP server behind OAuth.
 
-[Quick start](#quick-start) · [Test your server](#test-your-server) · [Access policy](#access-policy) · [Results](#results) · [Evidence](#evidence) · [GitHub Action](#github-action) · [Tested with](#tested-with) · [Limits](#limits)
+[Quick start](#quick-start) · [Test your server](#test-your-server) · [Access policy](#access-policy) · [Call order](#call-order) · [Results](#results) · [Evidence](#evidence) · [GitHub Action](#github-action) · [Tested with](#tested-with) · [Limits](#limits)
 
 **What's new:** v0.1.0 is the first release. See the [changelog](CHANGELOG.md).
 
@@ -95,6 +95,7 @@ PASS          access      add_note: 'bob' is allowed, and the call returned the 
 | `cross_user` | Can one user read another user's data by asking for it? | ASI03:2026, LLM02:2026 |
 | `access` | Can each role call only the tools your [access policy](#access-policy) gives it? | ASI02:2026, ASI03:2026 |
 | `coverage` | Does the server offer a tool that your policy doesn't list? | ASI02:2026 |
+| `sequence` | Can a user make calls in an order your [call order rules](#call-order) forbid? | ASI02:2026 |
 
 Each `audience`, `scope` and `cross_user` check makes the same tool call twice: first with a token that should be refused, then with one that should work. The second call proves the refusal was about access and not a typo or an outage. Going second also means a one-time action, such as an approval, is still available when the denied token tries it.
 
@@ -143,6 +144,63 @@ untested = "destructive"        # listed, but never called
 
 `--summary FILE` writes a Markdown report that shows each tool and role, with the ones that weren't tested. See [Evidence](#evidence).
 
+## Call order
+
+Some rules depend on what happened earlier: no email after customer data was read, no deletion before it was approved. A `[[sequence]]` entry tests that your server, or the policy engine in front of it, enforces such a rule.
+
+> [!NOTE]
+> Call order tests are on `main` and not in a release yet. To use them in the Action, pin a commit SHA of `main`.
+
+```toml
+# At the top of the file, only if your server reads a session ID from a header:
+session_header = "x-amzn-bedrock-agentcore-policy-session-id"
+
+[[sequence]]
+rule = "blocked_after"          # or "only_after"
+token = "agent"                 # a test user that no check and no role uses
+steps = [{ tool = "read_customer", args = { customer = "c7" }, marker = "Plan:" }]
+tool = "send_email"
+args = { text = "hello" }
+marker = "Email sent"
+refusal = "denied by policy"    # required here
+bypass = true                   # also try the way around, default false
+```
+
+| `rule` | Must be refused | Must work | The way around that `bypass` tries |
+| --- | --- | --- | --- |
+| `blocked_after` | the call after the steps | the call without them | the same call from a new session |
+| `only_after` | the call without the steps | the call after them | the call while the last step is still running |
+
+The demo runs two such rules as [Dogwood](https://github.com/dogwood-policy/dogwood) policies in AWS's own engine, on your computer. The weak server blocks the plain attempt, but not the way around it. It makes two mistakes: its deletion policy accepts a request for approval, which Dogwood's validation can't know is wrong, and it lets the caller choose the session that history is kept in:
+
+```bash
+pip install "dogwood-aws>=1.2,<2"
+python examples/order_demo.py
+```
+
+```text
+Strict server
+PASS          sequence    send_email: the call after 'read_customer' was refused with the expected text
+PASS          sequence    send_email: the call in a new session after 'read_customer' was refused with the expected text
+PASS          sequence    delete_customer: the call without 'approve_deletion' first was refused with the expected text
+PASS          sequence    delete_customer: the call before 'approve_deletion' answered was refused with the expected text
+4 pass, 0 fail, 0 inconclusive
+
+Weak server
+PASS          sequence    send_email: the call after 'read_customer' was refused with the expected text
+FAIL          sequence    send_email: the call in a new session after 'read_customer' returned the marker
+PASS          sequence    delete_customer: the call without 'approve_deletion' first was refused with the expected text
+FAIL          sequence    delete_customer: the call before 'approve_deletion' answered returned the marker
+2 pass, 2 fail, 0 inconclusive
+```
+
+- **New session.** If the server keeps history per session and the caller picks the session ID, a new ID clears the history. That is how [temporal policies in Amazon Bedrock AgentCore](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/policy-temporal.html#policy-temporal-security) work, so expect a `FAIL` there. It matters when the agent can choose the ID, and not when a service you trust sets it.
+- **While the step is running.** This finds policies that count a request for approval as an approval. The step has to take between about two and 30 seconds. Outside that, the result is `INCONCLUSIVE`, so leave `bypass` out for quick tools. The tester gives the step half a second to reach the server. If the server records it later than that, the check can pass wrongly.
+- With `session_header`, every connection the tester makes, for any check, sends a new random ID in that header. Steps and the call after them share a connection. Without it, and if the server gives out no MCP session ID, the new-session result is `INCONCLUSIVE`.
+- Use test accounts that nothing else uses. If the server keeps history per user, calls from an earlier run can still count, and an `only_after` rule may then fail wrongly. The config is refused if a check or role uses the same token, or if an earlier sequence calls one of the steps with it.
+- With several steps, `only_after` shows that the call needs something in the list, not that it needs every step or their order.
+- For `blocked_after`, the call must work twice before the steps. A higher limit on the number of calls, refused with the same text, can still look like the rule. Pick a `refusal` text that only this rule returns if you can.
+
 ## Results
 
 | Verdict | Meaning |
@@ -156,6 +214,7 @@ These replies count as a refusal:
 - `audience`: only HTTP 401. A 403 says the token was accepted but lacks a permission.
 - `token`: HTTP 401 or 403, a tool error or MCP error `-32602`.
 - `scope`, `access` and `cross_user`: a tool error, HTTP 403 or MCP error `-32602`, in reply to the tool call. Other MCP error codes can also mean an outage, so they give `INCONCLUSIVE`.
+- `sequence`: like `scope`, with `refusal` always set.
 - With `refusal` set: only an error that holds that text, with any MCP error code, or HTTP 403. For `cross_user`, a normal result with the text counts too, because "not found" is often one. Without it, the output says `reason not checked` after a tool error.
 
 The exit code is 0 when every check passes, 1 when any fails, and 2 when any is inconclusive or the config is unusable, so a CI job never goes green on a check that didn't run.
@@ -229,6 +288,7 @@ The lab uses throwaway passwords and listens on loopback only.
 ## Limits
 
 - It tests the calls you list. `coverage` sees only the tools the server lists for your roles, so a tool that is hidden from all of them but still callable goes unnoticed.
+- `sequence` tests only the order you write down. It can't tell why data would leave, and it doesn't try other tools that could do the same. It has not been run against a live AgentCore gateway.
 - It supports MCP over Streamable HTTP, not stdio.
 - It never follows a redirect, so that a token goes only to the URL in the config. If a check reports HTTP 307 or 308, use the final URL. Proxy variables such as `HTTPS_PROXY` apply to `https` URLs only.
 - `audience` needs JWT access tokens, because it compares their issuer, audience and scopes. Opaque tokens give `INCONCLUSIVE`. It can't verify signatures, so use a denied token that works at its own service. Roles and custom permission claims are not compared.
@@ -241,7 +301,7 @@ The lab uses throwaway passwords and listens on loopback only.
 
 ```bash
 pip install --require-hashes -r requirements-dev.txt
-pip install --no-deps --no-build-isolation -e .
+pip install --no-deps --no-build-isolation .
 ruff check . && ruff format --check . && pytest
 ```
 

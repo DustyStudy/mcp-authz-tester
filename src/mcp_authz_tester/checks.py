@@ -11,6 +11,7 @@ import base64
 import hashlib
 import json
 import time
+import uuid
 from collections import Counter
 from dataclasses import dataclass, replace
 from enum import StrEnum
@@ -22,12 +23,14 @@ from mcp import Client, MCPError
 from mcp.client.streamable_http import streamable_http_client
 from mcp.types import ListToolsRequest, ListToolsResult, PaginatedRequestParams
 
-from mcp_authz_tester.config import Check, Config, Tool
+from mcp_authz_tester.config import Check, Config, Sequence, Tool
 
 TIMEOUT_S = 30.0  # for one tool call, with connecting and closing
 INVALID_PARAMS = -32602
 CLOCK_SKEW_S = 300  # servers often accept a token for a few minutes after it expires
 NAMES_SHOWN = 20
+HEAD_START_S = 0.5  # for a step to reach the server before the call that must not overtake it
+SETTLE_S = 0.5  # replies closer together than this do not show which call the server ran first
 
 
 class Verdict(StrEnum):
@@ -48,6 +51,9 @@ class Reply(StrEnum):
     ERROR = "failed"
 
 
+WORKS = (Reply.EXPOSED, "")
+
+
 @dataclass(frozen=True)
 class Result:
     check: Check
@@ -58,6 +64,9 @@ class Result:
 
 async def run(config: Config) -> list[Result]:
     results: list[Result] = []
+    # First, so that no other check's calls are in the history that these rules look at.
+    for sequence in config.sequences:
+        results += await _judge_sequence(config, sequence)
     for check in config.checks:
         if check.kind == "token":
             results += await _judge_tokens(config, check)
@@ -77,7 +86,10 @@ def _with_ids(results: list[Result]) -> list[Result]:
         c = r.check
         # The order of a policy's allow list means nothing, so an access check leaves it out.
         allowed = None if c.kind == "access" else c.allowed
-        parts = json.dumps([c.kind, c.tool, c.args, allowed, c.denied], sort_keys=True, default=str)
+        call: list[Any] = [c.kind, c.tool, c.args, allowed, c.denied]
+        if c.steps:
+            call.append([[step.tool, step.args] for step in c.steps])
+        parts = json.dumps(call, sort_keys=True, default=str)
         name = hashlib.sha256(parts.encode()).hexdigest()
         seen[name] += 1  # the same call may be checked for two texts
         numbered.append(replace(r, id=name if seen[name] == 1 else f"{name}-{seen[name]}"))
@@ -91,7 +103,7 @@ async def _judge(config: Config, check: Check) -> tuple[Verdict, str]:
 
     # The denied call goes first: a one-time action such as an approval would be used up by the
     # allowed call, and the denied one would then fail for the wrong reason.
-    reply, note = await _call(config.url, denied, check)
+    reply, note = await _call(config.url, denied, check, config.session_header)
     outcome = f"the call with the denied token {check.denied!r} {reply}{note}"
     outcome += _reason(check, reply)
     verdict = _verdict(check.kind, reply, strict=bool(check.refusal))
@@ -103,7 +115,7 @@ async def _judge(config: Config, check: Check) -> tuple[Verdict, str]:
         return Verdict.INCONCLUSIVE, (
             f"{outcome}, but maybe for its scopes: it needs every scope the allowed token has"
         )
-    control, note = await _call(config.url, allowed, check)
+    control, note = await _call(config.url, allowed, check, config.session_header)
     if control is not Reply.EXPOSED or note:
         return (
             Verdict.INCONCLUSIVE,
@@ -122,14 +134,17 @@ async def _judge_tokens(config: Config, check: Check) -> list[Result]:
     calls: dict[str, str | None] = {"no token": None, **made}
     if old:
         calls[old] = config.tokens[check.denied]
-    replies = {name: await _call(config.url, bad, check) for name, bad in calls.items()}
-    control, control_note = await _call(config.url, allowed, check)
+    replies = {
+        name: await _call(config.url, bad, check, config.session_header)
+        for name, bad in calls.items()
+    }
+    control, control_note = await _call(config.url, allowed, check, config.session_header)
     results = []
     for name, (reply, note) in replies.items():
         when = ""
         if name in made and control is Reply.EXPOSED and _verdict("token", reply) is Verdict.PASS:
             # Again, now that the server has seen the real token and may have cached its claims.
-            again = await _call(config.url, made[name], check)
+            again = await _call(config.url, made[name], check, config.session_header)
             if _verdict("token", again[0]) is Verdict.FAIL:
                 (reply, note), when = again, " after the real token was used"
         verdict, detail = _verdict("token", reply), f"the call with {name} {reply}{note}{when}"
@@ -150,6 +165,58 @@ async def _judge_tokens(config: Config, check: Check) -> list[Result]:
     return results
 
 
+async def _judge_sequence(config: Config, sequence: Sequence) -> list[Result]:
+    """Make the call without the steps, then with them. One must work, the other be refused."""
+    check, token = sequence.check, config.tokens[sequence.check.allowed]
+    alone, header = replace(check, steps=()), config.session_header
+    names = ", ".join(ascii(step.tool) for step in check.steps)
+
+    def judge(
+        when: str, tried: tuple[Reply, str], control: str, works: tuple[Reply, str]
+    ) -> Result:
+        (reply, note), (worked, why) = tried, works
+        verdict = _verdict(check.kind, reply, strict=True)
+        detail = f"the call {when} {reply}{note}{_reason(check, reply)}"
+        if verdict is Verdict.PASS and (worked is not Reply.EXPOSED or why):
+            verdict, detail = Verdict.INCONCLUSIVE, f"the call {control} {worked}{why}"
+        return Result(replace(check, denied=when), verdict, detail)
+
+    before, after = f"without {names} first", f"after {names}"
+    first = await _call(config.url, token, alone, header)
+    if sequence.rule == "only_after":
+        way = f"before {ascii(check.steps[-1].tool)} answered"
+        refused = _verdict(check.kind, first[0], strict=True) is Verdict.PASS
+        early = None
+        if sequence.bypass and refused:
+            early = await _call(config.url, token, check, header, early=True)
+        then = await _call(config.url, token, check, header)
+        results = [judge(before, first, after, then)]
+        if early:
+            results.append(judge(way, early, after, then))
+    else:
+        way = f"in a new session after {names}"
+        if first == WORKS:  # again, or a tool that works only once would look like this rule
+            first = await _call(config.url, token, alone, header)
+        if first == WORKS:
+            then = await _call(config.url, token, check, header)
+            results = [judge(after, then, before, first)]
+        else:  # so a refusal after the steps would prove nothing
+            detail = f"the call {before} {first[0]}{first[1]}"
+            results = [Result(replace(check, denied=after), Verdict.INCONCLUSIVE, detail)]
+        if sequence.bypass and results[0].verdict is Verdict.PASS:
+            sessions: list[str] = []
+            again = await _call(config.url, token, alone, header, sessions=sessions)
+            result = judge(way, again, before, first)
+            if result.verdict is Verdict.PASS and not header and not sessions:
+                detail = f"the call {way} was not tested: set session_header, as MCP sent no ID"
+                result = replace(result, verdict=Verdict.INCONCLUSIVE, detail=detail)
+            results.append(result)
+    if sequence.bypass and len(results) == 1:
+        detail = f"the call {way} was not tried, because the rule itself was not shown to work"
+        results.append(Result(replace(check, denied=way), Verdict.INCONCLUSIVE, detail))
+    return results
+
+
 async def _judge_tool(config: Config, tool: Tool) -> list[Result]:
     """Call the tool once as every role, the roles that must be refused first."""
     if tool.marker is None:
@@ -167,7 +234,7 @@ async def _judge_tool(config: Config, tool: Tool) -> list[Result]:
             tool.line,
             tool.refusal,
         )
-        reply, note = await _call(config.url, config.tokens[role], check)
+        reply, note = await _call(config.url, config.tokens[role], check, config.session_header)
         if role in tool.allow:
             works = reply is Reply.EXPOSED and not note
             worked |= works
@@ -196,7 +263,7 @@ async def _judge_coverage(config: Config) -> Result:
     offered: set[str] = set()
     failed = []
     for role in config.roles:
-        names, complete = await _tool_names(config.url, config.tokens[role])
+        names, complete = await _tool_names(config, config.tokens[role])
         offered |= names
         if not complete:
             failed.append(role)
@@ -217,15 +284,16 @@ async def _judge_coverage(config: Config) -> Result:
     return Result(check, Verdict.PASS, detail)
 
 
-async def _tool_names(url: str, token: str) -> tuple[set[str], bool]:
+async def _tool_names(config: Config, token: str) -> tuple[set[str], bool]:
     """The tools the server lists for this token, and whether the list is complete."""
     names: set[str] = set()
     try:
         async with (
             asyncio.timeout(TIMEOUT_S),
-            _http(url, token) as http,
+            _http(config.url, token, session_header=config.session_header) as http,
             Client(
-                streamable_http_client(url, http_client=http), read_timeout_seconds=TIMEOUT_S
+                streamable_http_client(config.url, http_client=http),
+                read_timeout_seconds=TIMEOUT_S,
             ) as client,
         ):
             cursor, seen = None, set()
@@ -292,9 +360,12 @@ async def _no_redirect(response: httpx2.Response) -> None:
     response.headers.pop("location", None)
 
 
-def _http(url: str, token: str | None, *hooks: Any) -> httpx2.AsyncClient:
+def _http(url: str, token: str | None, *hooks: Any, session_header: str = "") -> httpx2.AsyncClient:
+    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    if session_header:
+        headers[session_header] = str(uuid.uuid4())
     return httpx2.AsyncClient(
-        headers={"Authorization": f"Bearer {token}"} if token else {},
+        headers=headers,
         timeout=TIMEOUT_S,
         event_hooks={"response": [_no_redirect, *hooks]},
         # A proxy from the environment only passes https through. Over http it would read the token.
@@ -302,25 +373,53 @@ def _http(url: str, token: str | None, *hooks: Any) -> httpx2.AsyncClient:
     )
 
 
-async def _call(url: str, token: str | None, check: Check) -> tuple[Reply, str]:
-    """What the server did with one tool call. The note never holds response text."""
-    connecting = called = 0  # HTTP status of the newest reply before, and to, the tool call
+async def _call(
+    url: str,
+    token: str | None,
+    check: Check,
+    session_header: str = "",
+    *,
+    early: bool = False,
+    sessions: list[str] | None = None,
+) -> tuple[Reply, str]:
+    """What the server did with one tool call, after its steps. The note never holds response text.
+
+    Early: make the call while the last step is still waiting for its reply. Sessions receives any
+    session ID that the server gives out.
+    """
+    connecting = 0  # HTTP status of the newest reply before any tool call
+    called: dict[str, int] = {}  # HTTP status of the newest reply to a call of each tool
     connected = False
     outcome: tuple[Reply, str] | None = None
 
     async def record(response: httpx2.Response) -> None:
-        nonlocal connecting, called
+        nonlocal connecting
+        if sessions is not None and (session := response.headers.get("mcp-session-id")):
+            sessions.append(session)
         if response.request.method != "POST":  # the optional GET stream is often a 405
             return
-        if b'"tools/call"' in response.request.content:
-            called = response.status_code
+        request = json.loads(response.request.content)
+        if request.get("method") == "tools/call":
+            called[request["params"]["name"]] = response.status_code
         else:
             connecting = response.status_code
 
+    async def one(client: Client, call: Check) -> tuple[Reply, str]:
+        called.pop(call.tool, None)
+        try:
+            reply, note = _reply(await client.call_tool(call.tool, call.args), call)
+        except Exception as e:  # noqa: BLE001 - any failure is an outcome to classify
+            reply, note = _failure(e, called.get(call.tool, 0), call)
+        status = called.get(call.tool, 0)
+        if 300 <= status < 400 and reply not in (Reply.EXPOSED, Reply.LEAKED):
+            return Reply.ERROR, f" (HTTP {status}, a redirect)"  # it says nothing about access
+        return reply, note
+
     try:
         async with (
-            asyncio.timeout(TIMEOUT_S),  # the client's own timeouts restart with every byte
-            _http(url, token, record) as http,
+            # The client's own timeouts restart with every byte.
+            asyncio.timeout(TIMEOUT_S * (1 + len(check.steps))),
+            _http(url, token, record, session_header=session_header) as http,
             Client(
                 streamable_http_client(url, http_client=http),
                 read_timeout_seconds=TIMEOUT_S,
@@ -329,10 +428,15 @@ async def _call(url: str, token: str | None, check: Check) -> tuple[Reply, str]:
             ) as client,
         ):
             connected = True
-            try:
-                outcome = _reply(await client.call_tool(check.tool, check.args), check)
-            except Exception as e:  # noqa: BLE001 - any failure is an outcome to classify
-                outcome = _failure(e, called, check)
+            for step in check.steps[:-1] if early else check.steps:
+                if problem := _step_problem(step, *await one(client, step)):
+                    outcome = Reply.ERROR, problem
+                    break
+            else:
+                if early:
+                    outcome = await _overtake(one, client, check)
+                else:
+                    outcome = await one(client, check)
     except Exception as e:  # noqa: BLE001
         if outcome is None:  # otherwise only closing the connection failed
             if connected:
@@ -343,9 +447,38 @@ async def _call(url: str, token: str | None, check: Check) -> tuple[Reply, str]:
                 return Reply.TURNED_AWAY, ""
             http_status = f"HTTP {connecting}, " if connecting >= 300 else ""
             return Reply.ERROR, f" before the tool was called ({http_status}{type(e).__name__})"
-    if outcome and 300 <= called < 400 and outcome[0] not in (Reply.EXPOSED, Reply.LEAKED):
-        return Reply.ERROR, f" (HTTP {called}, a redirect)"  # it says nothing about access
     return outcome or (Reply.ERROR, "")
+
+
+async def _overtake(one: Any, client: Client, check: Check) -> tuple[Reply, str]:
+    """Make the call while the last step is pending. Proves nothing if the step was faster."""
+    last = check.steps[-1]
+    step = asyncio.create_task(one(client, last))
+    try:
+        await asyncio.wait([step], timeout=HEAD_START_S)
+        if step.done():
+            problem = _step_problem(last, *step.result())
+            return Reply.ERROR, problem or f" to come first: {ascii(last.tool)} answered too fast"
+        reply, note = await one(client, check)
+        in_time = not step.done()
+        if in_time and reply in (Reply.EXPOSED, Reply.LEAKED):
+            await asyncio.wait([step], timeout=SETTLE_S)
+            if step.done() and not _step_problem(last, *step.result()):
+                return Reply.ERROR, f" to come clearly first: {ascii(last.tool)} answered with it"
+            return reply, note  # the step was pending, or never worked at all
+        if problem := _step_problem(last, *await step):
+            return Reply.ERROR, problem
+        if not in_time:
+            return Reply.ERROR, f" to come first: {ascii(last.tool)} answered too fast"
+        return reply, note
+    finally:
+        step.cancel()
+
+
+def _step_problem(step: Check, reply: Reply, note: str) -> str:
+    if reply is Reply.EXPOSED:
+        return ""
+    return f", because the step {ascii(step.tool)} {reply}{note}"
 
 
 def _reply(result: Any, check: Check) -> tuple[Reply, str]:

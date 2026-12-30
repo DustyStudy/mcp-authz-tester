@@ -14,12 +14,21 @@ from typing import Any
 from urllib.parse import urlsplit
 
 KINDS = ("audience", "scope", "cross_user", "token")
-_TOP = {"url", "audience", "roles", "tokens", "check", "tool"}
+RULES = ("only_after", "blocked_after")
+_TOP = {"url", "audience", "session_header", "roles", "tokens", "check", "tool", "sequence"}
 _CHECK = {"kind", "tool", "args", "allowed", "denied", "marker"}
 _REFUSAL_KINDS = ("scope", "cross_user")  # an audience or token check is refused by HTTP status
 _TOKEN_CHECK = {"kind", "tool", "args", "allowed", "expired", "marker"}
 _TOOL = {"name", "allow", "args", "marker", "refusal"}
 _UNTESTED_TOOL = {"name", "allow", "untested"}
+_SEQUENCE = {"rule", "token", "steps", "tool", "args", "marker", "refusal", "bypass"}
+_STEP = {"tool", "args", "marker"}
+# Headers the MCP client or the tester sets itself.
+_RESERVED_HEADER = re.compile(
+    r"(authorization|cookie|host|connection|accept|content-|mcp-|proxy-|transfer-|te$|trailer|upgrade"
+    r"|origin|user-agent|last-event-id)",
+    re.I,
+)
 
 
 class ConfigError(ValueError):
@@ -36,6 +45,7 @@ class Check:
     args: dict[str, Any] = field(default_factory=dict)
     line: int = 1  # where its [[check]] is in the config file
     refusal: str = ""  # text only an authorization error returns, if the config gives it
+    steps: tuple[Check, ...] = ()  # calls that must work first, on the same connection
 
 
 @dataclass(frozen=True)
@@ -52,6 +62,15 @@ class Tool:
 
 
 @dataclass(frozen=True)
+class Sequence:
+    """A rule about call order: the tool works only after the steps, or is blocked after them."""
+
+    rule: str
+    check: Check  # with the steps
+    bypass: bool = False  # also try a way around the rule
+
+
+@dataclass(frozen=True)
 class Config:
     url: str
     audience: str | None
@@ -60,6 +79,8 @@ class Config:
     roles: tuple[str, ...] = ()  # token names the policy decides about
     tools: tuple[Tool, ...] = ()
     sha256: str = ""  # of the config file
+    sequences: tuple[Sequence, ...] = ()
+    session_header: str = ""  # gets a new random ID on every connection
 
 
 def load(path: Path) -> Config:
@@ -85,8 +106,9 @@ def load(path: Path) -> Config:
         raise ConfigError("token names must not hold line breaks or control characters")
     tokens = {name: _token(name, variable) for name, variable in names.items()}
     entries, policy = _tables(doc, "check"), _tables(doc, "tool")
-    if not entries and not policy:
-        raise ConfigError("at least one [[check]] or [[tool]] is required")
+    ordered = _tables(doc, "sequence")
+    if not entries and not policy and not ordered:
+        raise ConfigError("at least one [[check]], [[tool]] or [[sequence]] is required")
     checks = tuple(
         _check(entry, f"check {i}", tokens, line)
         for i, (entry, line) in enumerate(_with_lines(source, "check", entries), 1)
@@ -107,7 +129,16 @@ def load(path: Path) -> Config:
         raise ConfigError(
             "an audience check needs a top-level audience: the aud this server expects"
         )
-    return Config(url, audience, tokens, checks, roles, tools, hashlib.sha256(content).hexdigest())
+    sequences = tuple(
+        _sequence(entry, f"sequence {i}", tokens, line)
+        for i, (entry, line) in enumerate(_with_lines(source, "sequence", ordered), 1)
+    )
+    _separate(sequences, checks, roles, tokens)
+    header = _text(doc, "session_header", "config") if "session_header" in doc else ""
+    if header and (not re.fullmatch(r"[A-Za-z0-9_-]+", header) or _RESERVED_HEADER.match(header)):
+        raise ConfigError("session_header must be the name of a header that MCP does not use")
+    digest = hashlib.sha256(content).hexdigest()
+    return Config(url, audience, tokens, checks, roles, tools, digest, sequences, header)
 
 
 def _tables(doc: dict[str, Any], key: str) -> list[Any]:
@@ -162,6 +193,62 @@ def _tool(entry: Any, where: str, roles: tuple[str, ...], line: int) -> Tool:
         )
     args, marker, refusal = _call(entry, name, where)
     return Tool(name, allow, marker, args, line, refusal)
+
+
+def _sequence(entry: Any, where: str, tokens: dict[str, str], line: int) -> Sequence:
+    if not isinstance(entry, dict):
+        raise ConfigError(f"{where} must be a table")
+    _only(entry, _SEQUENCE, where)
+    rule, token, tool = (_text(entry, key, where) for key in ("rule", "token", "tool"))
+    if rule not in RULES:
+        raise ConfigError(f"{where}: rule must be one of {', '.join(RULES)}")
+    if token not in tokens:  # not echoed: someone may have pasted the token itself here
+        raise ConfigError(f"{where}: token must be a name from [tokens]")
+    bypass, steps = entry.get("bypass", False), []
+    if not isinstance(bypass, bool):
+        raise ConfigError(f"{where}: bypass must be true or false")
+    if not isinstance(entry.get("steps"), list) or not entry["steps"]:
+        raise ConfigError(f"{where}: steps must be a list of at least one call")
+    for i, step in enumerate(entry["steps"], 1):
+        place = f"{where}, step {i}"
+        if not isinstance(step, dict):
+            raise ConfigError(f"{place} must be a table")
+        _only(step, _STEP, place)
+        name = _text(step, "tool", place)
+        args, marker, _ = _call(step, name, place)
+        steps.append(Check("step", name, token, "", marker, args, line))
+    if rule == "only_after" and tool in [step.tool for step in steps]:
+        raise ConfigError(f"{where}: a tool that works only after itself could never be called")
+    # The same call must work at another time, so only its text shows why it was refused.
+    _text(entry, "refusal", where)
+    args, marker, refusal = _call(entry, tool, where)
+    check = Check("sequence", tool, token, "", marker, args, line, refusal, tuple(steps))
+    return Sequence(rule, check, bypass)
+
+
+def _separate(
+    sequences: tuple[Sequence, ...],
+    checks: tuple[Check, ...],
+    roles: tuple[str, ...],
+    tokens: dict[str, str],
+) -> None:
+    """A server may keep history per user, so another test's calls could decide a rule's result."""
+    others = {name for c in checks for name in (c.allowed, c.denied) if name} | set(roles)
+    taken = {tokens[name] for name in others}
+    called: set[tuple[str, str]] = set()
+    for i, sequence in enumerate(sequences, 1):
+        check, token = sequence.check, tokens[sequence.check.allowed]
+        if token in taken:
+            raise ConfigError(
+                f"sequence {i}: use the token of a test user that no check and no role uses"
+            )
+        steps = {(token, step.tool) for step in check.steps}
+        if steps & called:
+            raise ConfigError(
+                f"sequence {i}: an earlier sequence calls one of its steps, so use another test "
+                "user's token"
+            )
+        called |= steps | {(token, check.tool)}
 
 
 def _names(table: dict[str, Any], key: str, where: str, known: Collection[str]) -> tuple[str, ...]:

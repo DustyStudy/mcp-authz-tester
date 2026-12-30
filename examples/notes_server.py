@@ -11,7 +11,7 @@ import contextlib
 import socket
 import threading
 import time
-from collections.abc import Collection, Iterator
+from collections.abc import Callable, Collection, Iterator
 
 import jwt
 import uvicorn
@@ -22,6 +22,7 @@ from mcp.server.auth.provider import AccessToken, TokenVerifier
 from mcp.server.auth.settings import AuthSettings
 from mcp.server.mcpserver.exceptions import ToolError
 from pydantic import AnyHttpUrl
+from starlette.applications import Starlette
 
 FLAWS = ("audience", "scope", "cross_user", "signature", "new_tool")
 ISSUER = "https://issuer.example.com"
@@ -106,12 +107,11 @@ def build(url: str, flaws: Collection[str]) -> MCPServer:
 
 
 @contextlib.contextmanager
-def serve(flaws: Collection[str] = ()) -> Iterator[str]:
-    """Run the server on a free loopback port and yield its URL."""
+def run_app(build_app: Callable[[str], Starlette]) -> Iterator[str]:
+    """Run the app for a URL on a free loopback port and yield the URL."""
     with socket.create_server(("127.0.0.1", 0)) as sock:
         url = f"http://127.0.0.1:{sock.getsockname()[1]}/mcp"
-        app = build(url, flaws).streamable_http_app()
-        server = uvicorn.Server(uvicorn.Config(app, log_level="error"))
+        server = uvicorn.Server(uvicorn.Config(build_app(url), log_level="error"))
         thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
         thread.start()
         try:
@@ -124,3 +124,9 @@ def serve(flaws: Collection[str] = ()) -> Iterator[str]:
         finally:
             server.should_exit = True
             thread.join(10)
+
+
+@contextlib.contextmanager
+def serve(flaws: Collection[str] = ()) -> Iterator[str]:
+    with run_app(lambda url: build(url, flaws).streamable_http_app()) as url:
+        yield url

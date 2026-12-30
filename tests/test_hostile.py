@@ -240,14 +240,15 @@ def test_bad_token_accepted_only_after_the_real_one_was_seen():
     good = jwt.encode({"sub": "x"}, "k" * 32)
     seen = []
 
-    async def call(_url, token, _check):
+    async def call(_url, token, _check, session_header):
+        assert session_header == "x-session"  # a server may need it on every call
         reply = checks.Reply.EXPOSED if token == good or (token and seen) else None
         if token == good:
             seen.append(token)
         return reply or checks.Reply.UNAUTHORIZED, ""
 
     check = Check("token", "t", "good", "", "SECRET")
-    config = Config("", None, {"good": good}, (check,))
+    config = Config("", None, {"good": good}, (check,), session_header="x-session")
     with pytest.MonkeyPatch.context() as patch:
         patch.setattr(checks, "_call", call)
         got = [r.verdict for r in asyncio.run(checks.run(config))]

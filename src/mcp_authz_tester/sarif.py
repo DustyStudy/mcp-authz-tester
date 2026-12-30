@@ -18,6 +18,7 @@ RULES = {
     "token": ("Bad-token check did not pass", "9.1", "cwe-287"),
     "access": ("Access policy check did not pass", "8.1", "cwe-862"),
     "coverage": ("The access policy does not cover every tool", "5.3", "cwe-862"),
+    "sequence": ("Call order check did not pass", "8.1", "cwe-841"),
 }
 
 
