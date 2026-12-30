@@ -36,7 +36,7 @@ OK = text("SECRET")
 
 
 @contextlib.contextmanager
-def serve(answer, paths=None):
+def serve(answer, paths=None, ids=None):
     """answer(method, denied) gives a JSON-RPC result or error, (status, headers, body) or None."""
 
     async def app(scope, receive, send):
@@ -48,6 +48,8 @@ def serve(answer, paths=None):
             body, more = body + message.get("body", b""), message.get("more_body", False)
         denied = dict(scope["headers"]).get(b"authorization") == b"Bearer bad-token"
         request = json.loads(body) if scope["method"] == "POST" else {"method": scope["method"]}
+        if ids is not None:
+            ids.append(request.get("id"))
         reply = answer(request["method"], denied)
         if reply is None:
             reply = {
@@ -80,9 +82,9 @@ def serve(answer, paths=None):
         thread.join(5)
 
 
-def verdict(answer, kind="scope", marker="SECRET"):
+def verdict(answer, kind="scope", marker="SECRET", ids=None):
     check = Check(kind, "approve", "good", "bad", marker)
-    with serve(answer) as url:
+    with serve(answer, ids=ids) as url:
         config = Config(url, None, {"good": "good-token", "bad": "bad-token"}, (check,))
         [result] = asyncio.run(checks.run(config))
     return result.verdict
@@ -418,3 +420,22 @@ def test_proxy_variables_apply_to_https_only(monkeypatch):
     assert verdict(denied_call(text("no", is_error=True))) is Verdict.PASS  # not sent to the proxy
     assert checks._http("https://a.example/mcp", "t").trust_env
     assert not checks._http("http://a.example/mcp", "t").trust_env
+
+
+@pytest.mark.parametrize(
+    ("body", "expected"),
+    [
+        (HIDDEN, Verdict.INCONCLUSIVE),
+        (text("no", is_error=True), Verdict.INCONCLUSIVE),
+        (OK, Verdict.FAIL),
+    ],
+)
+def test_redirect_is_no_refusal_whatever_its_body_says(body, expected):
+    def answer(method, denied):
+        if method != "tools/call":
+            return None
+        document = json.dumps({"jsonrpc": "2.0", "id": ids[-1], **body}).encode()
+        return (307, {**JSON, "location": "/collect"}, document) if denied else OK
+
+    ids = []
+    assert verdict(answer, ids=ids) is expected

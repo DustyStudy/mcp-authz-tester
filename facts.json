@@ -1,0 +1,230 @@
+{
+ "open": [
+  [
+   "PASS",
+   "coverage",
+   "tools/list",
+   "the policy lists every tool offered to its roles (2), with 1 refusal to test"
+  ],
+  [
+   "PASS",
+   "access",
+   "search_invoices",
+   "'alice' is allowed, and the call returned the marker"
+  ],
+  [
+   "PASS",
+   "access",
+   "search_invoices",
+   "'bob' is allowed, and the call returned the marker"
+  ],
+  [
+   "FAIL",
+   "access",
+   "approve_payment",
+   "'alice' is not allowed, and the call returned the marker"
+  ],
+  [
+   "PASS",
+   "access",
+   "approve_payment",
+   "'bob' is allowed, and the call returned the marker"
+  ]
+ ],
+ "fixed": [
+  [
+   "PASS",
+   "coverage",
+   "tools/list",
+   "the policy lists every tool offered to its roles (2), with 1 refusal to test"
+  ],
+  [
+   "PASS",
+   "access",
+   "search_invoices",
+   "'alice' is allowed, and the call returned the marker"
+  ],
+  [
+   "PASS",
+   "access",
+   "search_invoices",
+   "'bob' is allowed, and the call returned the marker"
+  ],
+  [
+   "PASS",
+   "access",
+   "approve_payment",
+   "'alice' is not allowed, and the call was refused with the expected text"
+  ],
+  [
+   "PASS",
+   "access",
+   "approve_payment",
+   "'bob' is allowed, and the call returned the marker"
+  ]
+ ],
+ "crash": [
+  [
+   "PASS",
+   "coverage",
+   "tools/list",
+   "the policy lists every tool offered to its roles (2), with 1 refusal to test"
+  ],
+  [
+   "PASS",
+   "access",
+   "search_invoices",
+   "'alice' is allowed, and the call returned the marker"
+  ],
+  [
+   "PASS",
+   "access",
+   "search_invoices",
+   "'bob' is allowed, and the call returned the marker"
+  ],
+  [
+   "INCONCLUSIVE",
+   "access",
+   "approve_payment",
+   "'alice' is not allowed, and the call was refused by the tool, without the expected refusal text"
+  ],
+  [
+   "PASS",
+   "access",
+   "approve_payment",
+   "'bob' is allowed, and the call returned the marker"
+  ]
+ ],
+ "tokens": [
+  [
+   "PASS",
+   "token",
+   "search_invoices",
+   "the call with no token got HTTP 401"
+  ],
+  [
+   "PASS",
+   "token",
+   "search_invoices",
+   "the call with an altered token got HTTP 401"
+  ],
+  [
+   "PASS",
+   "token",
+   "search_invoices",
+   "the call with an unsigned token (alg none) got HTTP 401"
+  ],
+  [
+   "PASS",
+   "audience",
+   "search_invoices",
+   "the call with the denied token 'alice_other' got HTTP 401"
+  ],
+  [
+   "PASS",
+   "coverage",
+   "tools/list",
+   "the policy lists every tool offered to its roles (2), with 1 refusal to test"
+  ],
+  [
+   "PASS",
+   "access",
+   "search_invoices",
+   "'alice' is allowed, and the call returned the marker"
+  ],
+  [
+   "PASS",
+   "access",
+   "search_invoices",
+   "'bob' is allowed, and the call returned the marker"
+  ],
+  [
+   "PASS",
+   "access",
+   "approve_payment",
+   "'alice' is not allowed, and the call was refused with the expected text"
+  ],
+  [
+   "PASS",
+   "access",
+   "approve_payment",
+   "'bob' is allowed, and the call returned the marker"
+  ]
+ ],
+ "new": [
+  [
+   "FAIL",
+   "coverage",
+   "tools/list",
+   "the policy does not list 1: 'export_payroll'"
+  ],
+  [
+   "PASS",
+   "access",
+   "search_invoices",
+   "'alice' is allowed, and the call returned the marker"
+  ],
+  [
+   "PASS",
+   "access",
+   "search_invoices",
+   "'bob' is allowed, and the call returned the marker"
+  ],
+  [
+   "PASS",
+   "access",
+   "approve_payment",
+   "'alice' is not allowed, and the call was refused with the expected text"
+  ],
+  [
+   "PASS",
+   "access",
+   "approve_payment",
+   "'bob' is allowed, and the call returned the marker"
+  ]
+ ],
+ "listed": [
+  [
+   "PASS",
+   "coverage",
+   "tools/list",
+   "the policy lists every tool offered to its roles (3), with 2 refusals to test"
+  ],
+  [
+   "PASS",
+   "access",
+   "search_invoices",
+   "'alice' is allowed, and the call returned the marker"
+  ],
+  [
+   "PASS",
+   "access",
+   "search_invoices",
+   "'bob' is allowed, and the call returned the marker"
+  ],
+  [
+   "PASS",
+   "access",
+   "approve_payment",
+   "'alice' is not allowed, and the call was refused with the expected text"
+  ],
+  [
+   "PASS",
+   "access",
+   "approve_payment",
+   "'bob' is allowed, and the call returned the marker"
+  ],
+  [
+   "PASS",
+   "access",
+   "export_payroll",
+   "'alice' is not allowed, and the call was refused by the tool (reason not checked)"
+  ],
+  [
+   "PASS",
+   "access",
+   "export_payroll",
+   "'bob' is allowed, and the call returned the marker"
+  ]
+ ]
+}

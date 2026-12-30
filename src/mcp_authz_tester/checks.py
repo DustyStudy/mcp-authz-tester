@@ -343,6 +343,8 @@ async def _call(url: str, token: str | None, check: Check) -> tuple[Reply, str]:
                 return Reply.TURNED_AWAY, ""
             http_status = f"HTTP {connecting}, " if connecting >= 300 else ""
             return Reply.ERROR, f" before the tool was called ({http_status}{type(e).__name__})"
+    if outcome and 300 <= called < 400 and outcome[0] not in (Reply.EXPOSED, Reply.LEAKED):
+        return Reply.ERROR, f" (HTTP {called}, a redirect)"  # it says nothing about access
     return outcome or (Reply.ERROR, "")
 
 
