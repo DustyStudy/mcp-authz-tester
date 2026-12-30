@@ -19,18 +19,21 @@ NO = "needs the notes:write scope"
 def app(url, flaw, stored):
     """The demo server, with a tool that stores a note and one that lists the notes."""
     server = build(url, ())
-    looks = []
+    looks, queue = [], []
 
     @server.tool()
     def save(note: dict[str, list[str]]) -> str:
         user, allowed = get_access_token().subject, "notes:write" in get_access_token().scopes
         [text] = note["lines"]
         if allowed:
+            stored.extend(queue)
             if flaw != "lost" and (flaw, user) != ("lost for carol", "carol"):
                 stored.append((user, text))
             return f"Saved {text}"
         if flaw == "late":
             threading.Timer(0.1, stored.append, [(user, text)]).start()
+        elif flaw == "after the looks":
+            queue.append((user, text))
         elif flaw in ("early", "silent", "own", "private", "leaky"):
             stored.append((user, text))
         if flaw == "silent":
@@ -125,7 +128,7 @@ def test_without_an_effect_the_early_write_is_missed():
 
 
 def test_change_after_the_wait_is_missed_as_documented():
-    assert results("scope", "late", wait=0)[0].verdict is P
+    assert results("scope", "after the looks", wait=0)[0].verdict is P
 
 
 def test_detail_says_what_was_seen_and_by_whom():
