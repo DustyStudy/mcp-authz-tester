@@ -2,6 +2,7 @@
 
 import asyncio
 import sys
+from dataclasses import replace
 
 import httpx2
 from mcp import Client
@@ -17,6 +18,14 @@ TOKENS = {
     "bob": ("mcp-client", "bob", "openid"),
     "bob_phone": ("mcp-client", "bob", "openid phone"),
     "carol": ("mcp-client", "carol", "openid"),
+}
+# FastMCP's from fastmcp/server.py, mcp-toolkit's from its policy in compose.yaml, and trimrag's as
+# it lists them itself, so for trimrag a tool that it hides would go unnoticed.
+DEPLOYED = {
+    18001: frozenset({"status", "read_phone"}),
+    18002: frozenset({"status", "read_phone"}),
+    18003: frozenset({"whoami", "echo"}),
+    18004: frozenset({"search", "list_documents", "add_document", "approve_document"}),
 }
 
 
@@ -61,7 +70,13 @@ async def main() -> int:
 
     def config(port: int, checks: list[Check], roles: tuple[str, ...], *tools: Tool) -> Config:
         return Config(
-            f"http://localhost:{port}/mcp", "mcp-lab", tokens, tuple(checks), roles, tools
+            f"http://localhost:{port}/mcp",
+            "mcp-lab",
+            tokens,
+            tuple(checks),
+            roles,
+            tools,
+            deployed=DEPLOYED[port],
         )
 
     fastmcp = (
@@ -73,7 +88,11 @@ async def main() -> int:
         Tool("status", ("alice", "bob_phone"), "lab-status-ok"),
         Tool("read_phone", ("bob_phone",), "555-0100", refusal="Unknown tool"),
     )
+    # FastMCP hides read_phone from Alice, so with her as the only role, only the list reveals it.
+    hiding = config(18002, [], ("alice",), Tool("status", ("alice",), "lab-status-ok"))
     servers = [
+        ("FastMCP, a hidden tool without the list", replace(hiding, deployed=None), 0),
+        ("FastMCP, a hidden tool with the list", hiding, 1),
         ("FastMCP, audience not set", config(18001, *fastmcp), 1),
         ("FastMCP, audience set", config(18002, *fastmcp), 0),
         (

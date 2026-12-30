@@ -10,7 +10,7 @@ Signing users in is only half of MCP security. The server must also reject token
 
 [Quick start](#quick-start) · [Test your server](#test-your-server) · [Access policy](#access-policy) · [Denied writes](#denied-writes) · [Call order](#call-order) · [Results](#results) · [Evidence](#evidence) · [GitHub Action](#github-action) · [Tested with](#tested-with) · [Limits](#limits)
 
-**What's new:** v0.3.0 reads the data back after a [denied write](#denied-writes), so a server that says no but does it anyway fails. It also stops when a [test token is for the wrong user](#test-your-server). See the [changelog](CHANGELOG.md).
+**What's new:** v0.4.0 tests that [approving one action doesn't allow another](#call-order), and compares your policy with the [tools you deployed](#deployed-tools), so a tool hidden from every role no longer goes unnoticed. See the [changelog](CHANGELOG.md).
 
 A 108-second film (narrated):
 
@@ -42,7 +42,7 @@ can't find a tool that's hidden from every role.
 Free, and open source. Don't hope it says no. Prove it.
 
 The coins and slots are an illustration. The tester results come from real runs at commit 76e000a, against a small
-example server built for the film. The three open-source servers are the ones under [Tested with](#tested-with).
+example server built for the film. The three open-source servers are the ones under [Tested with](#tested-with). Since v0.4.0, a list of [deployed tools](#deployed-tools) also finds a tool that is hidden from every role.
 
 </details>
 
@@ -320,7 +320,7 @@ permissions:
 
 steps:
   - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-  - uses: DustyStudy/mcp-authz-tester@v0.3.0 # or the full commit SHA of the release
+  - uses: DustyStudy/mcp-authz-tester@v0.4.0 # or the full commit SHA of the release
     with:
       config: authz.toml
       expected-url: ${{ vars.MCP_URL }}
@@ -331,12 +331,12 @@ steps:
 ```
 
 - Access tokens usually expire within the hour, so fetch fresh ones from your identity provider in an earlier step instead of storing them. Mask each one with `echo "::add-mask::$TOKEN"` before you write it to `$GITHUB_ENV`, or later steps show it in the log. An expired JWT gives `INCONCLUSIVE`, never `PASS`.
-- Releases are immutable, so a version tag such as `v0.3.0` never moves to other code.
+- Releases are immutable, so a version tag such as `v0.4.0` never moves to other code.
 - Alerts need a public repository or GitHub Advanced Security. Without either, set `upload-sarif: "false"`: the job still fails, and the log shows the results.
 - An alert closes when its check passes again. An `INCONCLUSIVE` result, such as an outage, keeps it open.
 - The upload step may warn about an "inconsistent fingerprint value". It is harmless: the tester sets its own fingerprints, so that each alert keeps following the same check.
 - The job summary shows each tool and role. The `report-file` output is the path of the [evidence report](#evidence), to upload as an artifact. Give that step `if: always()`, so that failures are kept too.
-- `deployed-tools`, in releases after v0.3.0, takes the path of a [list of deployed tools](#deployed-tools). An empty value is an error, so an unset variable can't skip the comparison.
+- `deployed-tools` takes the path of a [list of deployed tools](#deployed-tools). An empty value is an error, so an unset variable can't skip the comparison.
 - `expected-url` stops the run before any token is sent, unless the config names exactly that URL. Keep `MCP_URL` and the tokens in a [GitHub environment](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments) that only your protected branch can use.
 - Without `expected-url`, the config alone decides which variables are sent to which server, so anyone who can edit it can take the tokens. With it, someone who can edit the workflow file still can. Run the Action on pushes to a protected branch or on deployments, not on pull requests, and never with `pull_request_target` on a pull request's code.
 
@@ -353,7 +353,7 @@ The [lab](lab) runs Keycloak and three open-source MCP servers in Docker and tes
 | [mcp-toolkit](https://github.com/themonk-dev/mcp-toolkit), JWT strategy with a group policy | PASS | PASS | PASS | - |
 | [trimrag](https://github.com/Kouzi99/trimrag) 0.1.0, per-document permissions | PASS | PASS | PASS | PASS |
 
-On trimrag, the lab also tests a [denied write](#denied-writes): a refused upload doesn't show up in the list that an approver sees, while an allowed one does.
+On trimrag, the lab also tests a [denied write](#denied-writes): a refused upload doesn't show up in the list that an approver sees, while an allowed one does. On FastMCP, it uses a tool hidden from the only role in the policy: `coverage` passes without the list of [deployed tools](#deployed-tools) and fails with it.
 
 The FAIL is a documented setting, not a defect: [FastMCP's guide](https://gofastmcp.com/integrations/keycloak) tells you to set `audience` in production. The tester shows whether a deployment did.
 
