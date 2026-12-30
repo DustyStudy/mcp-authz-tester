@@ -120,6 +120,16 @@ For the `audience` check, the denied token needs a different `aud` and every sco
 
 A `token` check needs only one working token. It makes the other tokens from it. Add `expired = "name"` to also test a JWT of yours that expired more than five minutes ago. Use one signed with the current key, or the server may refuse it for its key. For opaque tokens, only the missing and the altered token are tested.
 
+A token for the wrong user can make a refusal look right. Say who each token must be for, and the run stops before any call if one is not:
+
+```toml
+[claims.alice]                  # a name from [tokens]
+sub = "alice"
+tenant = "acme"
+```
+
+Each claim must have exactly that value, or be a list that holds it. This works for JWTs and top-level claims only. It catches a mix-up in your pipeline and doesn't verify the signature. Error messages name the claim, never its value.
+
 ## Access policy
 
 List your roles and who may call each tool. Every role that isn't in `allow` must be refused.
@@ -289,6 +299,7 @@ The lab uses throwaway passwords and listens on loopback only.
 - It supports MCP over Streamable HTTP, not stdio.
 - It never follows a redirect, so that a token goes only to the URL in the config. If a check reports HTTP 307 or 308, use the final URL. Proxy variables such as `HTTPS_PROXY` apply to `https` URLs only.
 - `audience` needs JWT access tokens, because it compares their issuer, audience and scopes. Opaque tokens give `INCONCLUSIVE`. It can't verify signatures, so use a denied token that works at its own service. Roles and custom permission claims are not compared.
+- Without a [`claims`](#test-your-server) entry, the tester can't tell that a token is for the wrong user, and a refusal of that user can then count as a `PASS`.
 - Without `refusal`, a tool that fails for another reason, only for the denied user, looks the same as a refusal. So does an expired opaque token if the server accepts it at first and rejects it inside the tool.
 - Without `refusal`, `cross_user` passes when the denied call succeeds without the marker, because that is how a search hides another user's data. Pick a marker that is in the data itself. With `refusal`, a successful call whose text matches also passes, so use `scope` or a `[[tool]]` entry for tools that change data.
 - It looks for the marker in the tool's result or MCP error, not in log messages or in the body of an HTTP error.

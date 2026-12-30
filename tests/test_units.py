@@ -276,3 +276,51 @@ def test_nothing_is_sent_when_an_option_does_not_fit(write, monkeypatch, capsys,
     monkeypatch.setattr("sys.argv", ["x", str(write(GOOD)), option])
     assert cli.main() == 2
     assert message in capsys.readouterr().err
+
+
+@pytest.mark.parametrize(
+    ("wanted", "problem"),
+    [
+        ('sub = "alice"\ntenant = 1\ngroups = "staff"\n"https://x.example/org" = "acme"', None),
+        ('sub = "bob"', "another identity"),
+        ('org = "acme"', "another identity"),
+        ("tenant = true", "another identity"),  # Python takes true for 1
+        ('groups = "sta"', "another identity"),
+        ("", "at least one claim"),
+        ('sub = ""', "must be text"),
+        ("nested.sub = 1", "must be text"),
+    ],
+)
+def test_token_must_be_for_the_expected_identity(write, monkeypatch, wanted, problem):
+    claims = {"sub": "alice", "tenant": 1, "groups": ["dev", "staff"]}
+    claims["https://x.example/org"] = "acme"
+    monkeypatch.setenv("TOKEN_A", jwt.encode(claims, "k" * 32))
+    path = write(f"{GOOD}[claims.a]\n{wanted}\n")
+    if problem is None:
+        load(path)
+        return
+    with pytest.raises(ConfigError, match=problem) as e:
+        load(path)
+    assert "alice" not in str(e.value) and "bob" not in str(e.value)
+
+
+@pytest.mark.parametrize(
+    ("text", "problem"),
+    [
+        ('[claims.a]\nsub = "alice"', "not a JWT"),
+        ('[claims.pasted-secret-value]\nsub = "alice"', "named after"),
+    ],
+)
+def test_claims_that_cannot_be_compared_are_refused(write, text, problem):
+    with pytest.raises(ConfigError, match=problem) as e:
+        load(write(GOOD + text))
+    assert "secret" not in str(e.value)
+
+
+def test_wrong_identity_stops_the_run_before_any_call(write, monkeypatch, capsys):
+    monkeypatch.setenv("TOKEN_A", jwt.encode({"sub": "bob"}, "k" * 32))
+    monkeypatch.setattr(cli, "run", lambda _: pytest.fail("a call was made"))
+    path = write(GOOD + '[claims.a]\nsub = "alice"')
+    monkeypatch.setattr("sys.argv", ["mcp-authz-tester", str(path)])
+    assert cli.main() == 2
+    assert "another identity" in capsys.readouterr().err

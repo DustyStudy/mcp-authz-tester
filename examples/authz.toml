@@ -11,6 +11,10 @@ alice = "ALICE_TOKEN"                  # a normal user
 alice_other = "ALICE_OTHER_TOKEN"      # same issuer, issued for a different service
 bob = "BOB_TOKEN"                      # a second user, with the write scope
 
+# Who a token must be for. If it is for someone else, the run stops before any call.
+# [claims.alice]
+# sub = "alice"
+
 # A token issued for another service must be rejected.
 [[check]]
 kind = "audience"
