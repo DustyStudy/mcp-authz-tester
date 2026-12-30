@@ -69,6 +69,8 @@ data "archive_file" "tools" {
   output_path = "${path.module}/.build/tools.zip"
 }
 
+# The reason is at CKV_AWS_158 below.
+# nosemgrep: terraform.aws.security.aws-cloudwatch-log-group-unencrypted.aws-cloudwatch-log-group-unencrypted
 resource "aws_cloudwatch_log_group" "tools" {
   # checkov:skip=CKV_AWS_158: The function logs no data, and the lab is destroyed after each run.
   # checkov:skip=CKV_AWS_338: One week outlives the lab.
@@ -104,6 +106,8 @@ resource "aws_iam_role_policy" "tools" {
   policy = data.aws_iam_policy_document.tools.json
 }
 
+# The reason is at CKV_AWS_50 below.
+# nosemgrep: terraform.aws.security.aws-lambda-x-ray-tracing-not-active.aws-lambda-x-ray-tracing-not-active
 resource "aws_lambda_function" "tools" {
   # checkov:skip=CKV_AWS_50: Nothing to trace in a function that returns a fixed text.
   # checkov:skip=CKV_AWS_115: A reserved limit would take capacity from the rest of the account.
