@@ -10,7 +10,7 @@ Signing users in is only half of MCP security. The server must also reject token
 
 [Quick start](#quick-start) · [Test your server](#test-your-server) · [Access policy](#access-policy) · [Denied writes](#denied-writes) · [Call order](#call-order) · [Results](#results) · [Evidence](#evidence) · [GitHub Action](#github-action) · [Tested with](#tested-with) · [Limits](#limits)
 
-**What's new:** v0.2.0 tests [rules about call order](#call-order), such as "no deletion before approval", and tries to get around them. See the [changelog](CHANGELOG.md).
+**What's new:** v0.3.0 reads the data back after a [denied write](#denied-writes), so a server that says no but does it anyway fails. It also stops when a [test token is for the wrong user](#test-your-server). See the [changelog](CHANGELOG.md).
 
 A 108-second film (narrated):
 
@@ -281,7 +281,7 @@ permissions:
 
 steps:
   - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-  - uses: DustyStudy/mcp-authz-tester@v0.2.0 # or the full commit SHA of the release
+  - uses: DustyStudy/mcp-authz-tester@v0.3.0 # or the full commit SHA of the release
     with:
       config: authz.toml
       expected-url: ${{ vars.MCP_URL }}
@@ -292,7 +292,7 @@ steps:
 ```
 
 - Access tokens usually expire within the hour, so fetch fresh ones from your identity provider in an earlier step instead of storing them. Mask each one with `echo "::add-mask::$TOKEN"` before you write it to `$GITHUB_ENV`, or later steps show it in the log. An expired JWT gives `INCONCLUSIVE`, never `PASS`.
-- Releases are immutable, so a version tag such as `v0.2.0` never moves to other code.
+- Releases are immutable, so a version tag such as `v0.3.0` never moves to other code.
 - Alerts need a public repository or GitHub Advanced Security. Without either, set `upload-sarif: "false"`: the job still fails, and the log shows the results.
 - An alert closes when its check passes again. An `INCONCLUSIVE` result, such as an outage, keeps it open.
 - The upload step may warn about an "inconsistent fingerprint value". It is harmless: the tester sets its own fingerprints, so that each alert keeps following the same check.
@@ -312,6 +312,8 @@ The [lab](lab) runs Keycloak and three open-source MCP servers in Docker and tes
 | FastMCP 4.2.12, Keycloak provider, `audience` set | PASS | PASS | PASS | - |
 | [mcp-toolkit](https://github.com/themonk-dev/mcp-toolkit), JWT strategy with a group policy | PASS | PASS | PASS | - |
 | [trimrag](https://github.com/Kouzi99/trimrag) 0.1.0, per-document permissions | PASS | PASS | PASS | PASS |
+
+On trimrag, the lab also tests a [denied write](#denied-writes): a refused upload doesn't show up in the list that an approver sees, while an allowed one does.
 
 The FAIL is a documented setting, not a defect: [FastMCP's guide](https://gofastmcp.com/integrations/keycloak) tells you to set `audience` in production. The tester shows whether a deployment did.
 
