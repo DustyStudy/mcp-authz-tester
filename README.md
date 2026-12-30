@@ -180,7 +180,7 @@ wait = 5                               # seconds to wait before looking, 0 to 60
 
 The tester makes the denied call, waits and looks once. If the change is there, the check is a `FAIL`, whatever the server answered. Each allowed call must then make a change that `auditor` can see after the same wait. Otherwise the result is `INCONCLUSIVE`, because not seeing a change would prove nothing.
 
-- **Pick a reader who sees every user's data.** If the denied user's change lands where the reader can't look, the check can pass wrongly. The reader can't be a user who may make the call, because seeing your own change says nothing about anyone else's. The tester also looks as the denied user. If that user may not call the read tool, the output says so.
+- **Pick a reader who sees every user's data.** If the denied user's change lands where the reader can't look, the check can pass wrongly. It can't use the token of an allowed user, and it shouldn't be another token of one, because seeing your own change says nothing about anyone else's. The tester also looks as the denied user. If the server refuses that look, for any reason, the output says so, and only the reader's view counts.
 - **Set `wait` longer than your slowest queue.** A change that shows up later is missed, and so is one that is gone again by then.
 - The read must succeed whether or not the change is there, so use a list or a search and not a lookup that fails. If the tool returns only one page, the newest entries must be on it.
 - The marker must be text that a refusal doesn't produce. An audit log that records denied attempts with their arguments would give a wrong `FAIL`.
