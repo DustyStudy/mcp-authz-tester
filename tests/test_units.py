@@ -218,6 +218,7 @@ def test_altered_token_keeps_its_claims():
     token = jwt.encode({"sub": "x"}, "k" * 32, algorithm="HS256")
     for bad in (checks._altered(token), checks._unsigned(token)):
         assert bad != token and checks._claims(bad) == {"sub": "x"}
+    assert jwt.get_unverified_header(checks._unsigned(token)) == {"alg": "none", "typ": "JWT"}
     assert checks._altered("opaque") != "opaque" and checks._unsigned("opaque") is None
 
 
@@ -226,3 +227,16 @@ def test_example_config_loads(monkeypatch):
         monkeypatch.setenv(name, name)
     config = load(Path(__file__).parents[1] / "examples" / "authz.toml")
     assert (len(config.checks), len(config.tools)) == (4, 2)
+
+
+@pytest.mark.parametrize("headers", [{"kid": "k1", "typ": "at+jwt"}, {"crit": ["x"], "x": 1}])
+def test_made_tokens_keep_the_header_and_only_the_signature_changes(headers):
+    token = jwt.encode({"sub": "x"}, "k" * 32, algorithm="HS256", headers=headers)
+    header, claims = checks._decode(token)
+    assert checks._decode(checks._unsigned(token)) == ({**header, "alg": "none"}, claims)
+    assert checks._altered(token).rpartition(".")[0] == token.rpartition(".")[0]
+
+
+def test_expired_token_from_another_key_proves_nothing():
+    new, old = (jwt.encode({"sub": "x"}, "k" * 32, headers={"kid": kid}) for kid in ("2", "1"))
+    assert checks._differs(new, old) and not checks._differs(new, new)

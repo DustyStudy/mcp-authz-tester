@@ -31,7 +31,7 @@ PASS          cross_user  read_note: the call with the denied token 'bob' was re
 PASS          token       read_note: the call with no token got HTTP 401
 PASS          token       read_note: the call with an altered token got HTTP 401
 PASS          token       read_note: the call with an unsigned token (alg none) got HTTP 401
-PASS          coverage    tools/list: the policy lists every tool offered to its roles (2). Listed as untested: 'read_note'
+PASS          coverage    tools/list: the policy lists every tool offered to its roles (2) and tests 1 refusal. Listed as untested: 'read_note'
 PASS          access      add_note: 'alice' is not allowed, and the call was refused by the tool
 PASS          access      add_note: 'bob' is allowed, and the call returned the marker
 9 pass, 0 fail, 0 inconclusive
@@ -79,7 +79,7 @@ mcp-authz-tester authz.toml
 
 For the `audience` check, the denied token needs a different `aud` and every scope the allowed token has. Otherwise the server could be refusing it for its scopes.
 
-A `token` check needs only one working token. It makes the other tokens from it. Add `expired = "name"` to also test a JWT of yours that expired more than five minutes ago.
+A `token` check needs only one working token. It makes the other tokens from it. Add `expired = "name"` to also test a JWT of yours that expired more than five minutes ago. Use one signed with the current key, or the server may refuse it for its key. For opaque tokens, only the missing and the altered token are tested.
 
 ## Access policy
 
@@ -113,7 +113,7 @@ untested = "destructive"        # listed, but never called
 These replies count as a refusal:
 
 - `audience`: only HTTP 401. A 403 says the token was accepted but lacks a permission.
-- `token`: any refusal, because nothing else about the token is wrong.
+- `token`: HTTP 401 or 403, a tool error or MCP error `-32602`.
 - `scope`, `access` and `cross_user`: a tool error, HTTP 403 or MCP error `-32602`, in reply to the tool call. Other MCP error codes can also mean an outage, so they give `INCONCLUSIVE`.
 
 The exit code is 0 when every check passes, 1 when any fails, and 2 when any is inconclusive or the config is unusable, so a CI job never goes green on a check that didn't run.

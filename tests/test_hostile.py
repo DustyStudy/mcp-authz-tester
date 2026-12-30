@@ -231,6 +231,49 @@ def test_server_that_accepts_any_token_fails_every_row(token):
     assert {r.verdict for r in results} == {Verdict.FAIL}
 
 
+def test_bad_token_accepted_only_after_the_real_one_was_seen():
+    """A server that caches validated claims without the signature."""
+    good = jwt.encode({"sub": "x"}, "k" * 32)
+    seen = []
+
+    async def call(_url, token, _check):
+        reply = checks.Reply.EXPOSED if token == good or (token and seen) else None
+        if token == good:
+            seen.append(token)
+        return reply or checks.Reply.UNAUTHORIZED, ""
+
+    check = Check("token", "t", "good", "", "SECRET")
+    config = Config("", None, {"good": good}, (check,))
+    with pytest.MonkeyPatch.context() as patch:
+        patch.setattr(checks, "_call", call)
+        got = [r.verdict for r in asyncio.run(checks.run(config))]
+    assert got == [Verdict.PASS, Verdict.FAIL, Verdict.FAIL]
+
+
+def test_tool_the_client_would_drop_is_still_covered():
+    header = {"type": "object", "properties": {"a": {"type": "object", "x-mcp-header": "a b"}}}
+    discover = {
+        "supportedVersions": ["2026-07-28"],
+        "capabilities": {"tools": {}},
+        "serverInfo": INIT["serverInfo"],
+        "resultType": "complete",
+        "ttlMs": 0,
+        "cacheScope": "private",
+    }
+    listing = {
+        "tools": [
+            {"name": "approve", "inputSchema": {"type": "object"}},
+            {"name": "wipe_all", "inputSchema": header},
+        ],
+        "resultType": "complete",
+        "ttlMs": 0,
+        "cacheScope": "private",
+    }
+    answers = {"server/discover": {"result": discover}, "tools/list": {"result": listing}}
+    [coverage] = run(lambda method, _: answers.get(method), tools=(LISTED,))
+    assert coverage.verdict is Verdict.FAIL and "wipe_all" in coverage.detail
+
+
 def test_bad_token_check_needs_a_working_token():
     check = Check("token", "approve", "good", "", "SECRET")
     results = run(lambda method, _: (403, {}, b""), (check,))
@@ -266,8 +309,15 @@ def test_missing_tool_list_is_inconclusive(reply, monkeypatch):
 def test_endless_tool_list_stops(monkeypatch):
     monkeypatch.setattr(checks, "TIMEOUT_S", 1.0)
     answer = {"tools/list": tool_list("approve", cursor="again")}.get
-    [coverage] = run(lambda method, _: answer(method), tools=(LISTED,))
+    asked = []
+
+    def count(method, _):
+        asked.append(method)
+        return answer(method)
+
+    [coverage] = run(count, tools=(LISTED,))
     assert coverage.verdict is Verdict.INCONCLUSIVE
+    assert asked.count("tools/list") == 4  # two pages for each of the two roles
 
 
 def test_tool_names_from_the_server_cannot_forge_output():
