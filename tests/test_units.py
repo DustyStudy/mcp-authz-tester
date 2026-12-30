@@ -337,7 +337,7 @@ def test_wrong_identity_stops_the_run_before_any_call(write, monkeypatch, capsys
     assert "expected identity" in capsys.readouterr().err
 
 
-POLICY = """
+ONE_TOOL = """
 url = "https://mcp.example.com/mcp"
 roles = ["a"]
 [tokens]
@@ -352,7 +352,7 @@ untested = "reads only"
 def test_deployed_tools_are_read(write, tmp_path):
     path = tmp_path / "tools.txt"
     path.write_bytes(b"\xef\xbb\xbfread_note\r\n\r\n  add note \r\nread_note")
-    config = add_deployed(load(write(POLICY)), path)
+    config = add_deployed(load(write(ONE_TOOL)), path)
     assert config.deployed == {"read_note", "add note"}
     assert config.deployed_sha256 == hashlib.sha256(path.read_bytes()).hexdigest()
 
@@ -360,11 +360,11 @@ def test_deployed_tools_are_read(write, tmp_path):
 @pytest.mark.parametrize(
     ("config", "content", "message"),
     [
-        (POLICY, b" \n\n", "empty"),
-        (POLICY, b'{"tools": []}', "not JSON"),
-        (POLICY, b'"read_note"\n', "not JSON"),
-        (POLICY, "read_note".encode("utf-16"), "cannot read"),
-        (POLICY, None, "cannot read"),
+        (ONE_TOOL, b" \n\n", "empty"),
+        (ONE_TOOL, b'{"tools": []}', "not JSON"),
+        (ONE_TOOL, b'"read_note"\n', "not JSON"),
+        (ONE_TOOL, "read_note".encode("utf-16"), "cannot read"),
+        (ONE_TOOL, None, "cannot read"),
         (GOOD, b"read_note", "needs an access policy"),
     ],
 )
@@ -382,6 +382,6 @@ def test_unusable_deployed_tools_stop_the_run(
 
 def test_empty_deployed_tools_path_is_an_error_and_not_skipped(write, monkeypatch, capsys):
     monkeypatch.setattr(cli, "run", lambda _: pytest.fail("the server was called"))
-    monkeypatch.setattr("sys.argv", ["x", str(write(POLICY)), "--deployed-tools="])
+    monkeypatch.setattr("sys.argv", ["x", str(write(ONE_TOOL)), "--deployed-tools="])
     assert cli.main() == 2
     assert "cannot read" in capsys.readouterr().err
