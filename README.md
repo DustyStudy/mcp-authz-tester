@@ -8,7 +8,7 @@
 
 Signing users in is only half of MCP security. The server must also reject tokens issued for other services, enforce scopes on each tool, and keep one user out of another's data. This command-line tool makes those calls against your running server with your own test tokens and tells you which ones got through. It is for teams that run an MCP server behind OAuth.
 
-[Quick start](#quick-start) · [Test your server](#test-your-server) · [Access policy](#access-policy) · [Call order](#call-order) · [Results](#results) · [Evidence](#evidence) · [GitHub Action](#github-action) · [Tested with](#tested-with) · [Limits](#limits)
+[Quick start](#quick-start) · [Test your server](#test-your-server) · [Access policy](#access-policy) · [Denied writes](#denied-writes) · [Call order](#call-order) · [Results](#results) · [Evidence](#evidence) · [GitHub Action](#github-action) · [Tested with](#tested-with) · [Limits](#limits)
 
 **What's new:** v0.2.0 tests [rules about call order](#call-order), such as "no deletion before approval", and tries to get around them. See the [changelog](CHANGELOG.md).
 
@@ -158,6 +158,35 @@ untested = "destructive"        # listed, but never called
 
 `--summary FILE` writes a Markdown report that shows each tool and role, with the ones that weren't tested. See [Evidence](#evidence).
 
+## Denied writes
+
+A server can answer "denied" after it has already done the work. Add `effect` to a `[[tool]]` entry, or to a `scope` or `cross_user` check, and the tester reads the data back:
+
+```toml
+[[tool]]
+name = "add_note"
+allow = ["bob"]
+args = { text = "hello {unique}" }     # {unique} becomes a new ID for every call
+marker = "Note added"
+refusal = "needs the notes:write scope"
+
+[tool.effect]                          # [check.effect] for a [[check]]
+token = "auditor"                      # a test user who sees what every user writes
+tool = "list_notes"                    # a tool that only reads
+args = {}
+marker = "hello {unique}"              # text it returns only if the call took effect
+wait = 5                               # seconds to wait before looking, 0 to 60, default 2
+```
+
+The tester makes the denied call, waits and looks once. If the change is there, the check is a `FAIL`, whatever the server answered. Each allowed call must then make a change that `auditor` can see after the same wait. Otherwise the result is `INCONCLUSIVE`, because not seeing a change would prove nothing.
+
+- **Pick a reader who sees every user's data.** If the denied user's change lands where the reader can't look, the check can pass wrongly. It can't use the token of an allowed user, and it shouldn't be another token of one, because seeing your own change says nothing about anyone else's. The tester also looks as the denied user. If the server refuses that look, for any reason, the output says so, and only the reader's view counts.
+- **Set `wait` longer than your slowest queue.** A change that shows up later is missed, and so is one that is gone again by then.
+- The read must succeed whether or not the change is there, so use a list or a search and not a lookup that fails. If the tool returns only one page, the newest entries must be on it.
+- The marker must be text that a refusal doesn't produce. An audit log that records denied attempts with their arguments would give a wrong `FAIL`.
+- `effect` needs `refusal`, and a call that takes free text for `{unique}`. It can't test an approval or a deletion by ID alone, unless the call also takes a comment that you can read back.
+- Every run leaves the records of the allowed calls in the test system.
+
 ## Call order
 
 Some rules depend on what happened earlier: no email after customer data was read, no deletion before it was approved. A `[[sequence]]` entry tests that your server, or the policy engine in front of it, enforces such a rule.
@@ -168,7 +197,7 @@ session_header = "x-amzn-bedrock-agentcore-policy-session-id"
 
 [[sequence]]
 rule = "blocked_after"          # or "only_after"
-token = "agent"                 # a test user that no check and no role uses
+token = "agent"                 # a test user that no check, role or effect uses
 steps = [{ tool = "read_customer", args = { customer = "c7" }, marker = "Plan:" }]
 tool = "send_email"
 args = { text = "hello" }
@@ -208,7 +237,7 @@ FAIL          sequence    delete_customer: the call before 'approve_deletion' an
 - **New session.** If the server keeps history per session and the caller picks the session ID, a new ID clears the history. That is how [temporal policies in Amazon Bedrock AgentCore](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/policy-temporal.html#policy-temporal-security) work, so expect a `FAIL` there. It matters when the agent can choose the ID, and not when a service you trust sets it.
 - **While the step is running.** This finds policies that count a request for approval as an approval. The step has to take between about two and 30 seconds. Outside that, the result is `INCONCLUSIVE`, so leave `bypass` out for quick tools. The tester gives the step half a second to reach the server. If the server records it later than that, the check can pass wrongly. If the server finishes the step but holds back its answer, a call that is allowed by then counts as a `FAIL`.
 - With `session_header`, every connection the tester makes, for any check, sends a new random ID in that header. Steps and the call after them share a connection. Without it, and if the server gives the second connection no MCP session ID of its own, the new-session result is `INCONCLUSIVE`.
-- Use test accounts that nothing else uses. If the server keeps history per user, calls from an earlier run can still count, and an `only_after` rule may then fail wrongly. The config is refused if a check or role uses the same token, or if an earlier sequence calls one of the steps with it. If your rules affect each other through other tools, give each one its own test user.
+- Use test accounts that nothing else uses. If the server keeps history per user, calls from an earlier run can still count, and an `only_after` rule may then fail wrongly. The config is refused if a check, role or effect uses the same token, or if an earlier sequence calls one of the steps with it. If your rules affect each other through other tools, give each one its own test user.
 - With several steps, `only_after` shows that the call needs something in the list, not that it needs every step or their order.
 - For `blocked_after`, the call must work twice before the steps. A higher limit on the number of calls, refused with the same text, can still look like the rule. Pick a `refusal` text that only this rule returns if you can.
 
@@ -217,8 +246,8 @@ FAIL          sequence    delete_customer: the call before 'approve_deletion' an
 | Verdict | Meaning |
 | --- | --- |
 | `PASS` | The allowed call worked and the denied one was refused. For `coverage`, the policy lists every tool the server offers its roles. |
-| `FAIL` | The denied call got through, or the policy misses a tool. |
-| `INCONCLUSIVE` | The check proved nothing: the allowed call didn't work, a JWT had expired, the server turned the denied token away before the tool was called, the server returned an error, or the tokens don't fit the check. |
+| `FAIL` | The denied call got through or [took effect](#denied-writes), or the policy misses a tool. |
+| `INCONCLUSIVE` | The check proved nothing: the allowed call didn't work or its [effect](#denied-writes) wasn't seen, a JWT had expired, the server turned the denied token away before the tool was called, the server returned an error, or the tokens don't fit the check. |
 
 These replies count as a refusal:
 
@@ -299,13 +328,14 @@ The lab uses throwaway passwords and listens on loopback only.
 ## Limits
 
 - It tests the calls you list. `coverage` sees only the tools the server lists for your roles, so a tool that is hidden from all of them but still callable goes unnoticed.
+- Without [`effect`](#denied-writes), a verdict rests on the server's reply, so a call that was refused after it took effect gets a `PASS`. With it, a `PASS` means that the change you described was not in the place you named at the end of the wait. Other side effects go unnoticed, and `audience`, `token` and `sequence` checks can't use it.
 - `sequence` tests only the order you write down. It can't tell why data would leave, and it doesn't try other tools that could do the same. On a live AgentCore gateway it was run with three rules and one Lambda target (30 December 2026, [lab/agentcore](lab/agentcore/README.md)).
 - It supports MCP over Streamable HTTP, not stdio.
 - It never follows a redirect, so that a token goes only to the URL in the config. If a check reports HTTP 307 or 308, use the final URL. Proxy variables such as `HTTPS_PROXY` apply to `https` URLs only.
 - `audience` needs JWT access tokens, because it compares their issuer, audience and scopes. Opaque tokens give `INCONCLUSIVE`. It can't verify signatures, so use a denied token that works at its own service. Roles and custom permission claims are not compared.
 - Without a [`claims`](#test-your-server) entry, the tester can't tell that a token is for the wrong user, and a refusal of that user can then count as a `PASS`.
 - Without `refusal`, a tool that fails for another reason, only for the denied user, looks the same as a refusal. So does an expired opaque token if the server accepts it at first and rejects it inside the tool.
-- Without `refusal`, `cross_user` passes when the denied call succeeds without the marker, because that is how a search hides another user's data. Pick a marker that is in the data itself. With `refusal`, a successful call whose text matches also passes, so use `scope` or a `[[tool]]` entry for tools that change data.
+- Without `refusal`, `cross_user` passes when the denied call succeeds without the marker, because that is how a search hides another user's data. Pick a marker that is in the data itself. With `refusal`, a successful call whose text matches also passes, so use `scope`, a `[[tool]]` entry or `effect` for tools that change data.
 - It looks for the marker in the tool's result or MCP error, not in log messages or in the body of an HTTP error.
 - It doesn't check whether your server forwards the user's token to other services. That can't be seen from outside.
 

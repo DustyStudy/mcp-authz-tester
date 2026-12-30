@@ -73,6 +73,13 @@ args = { text = "hello" }
 marker = "Note added"
 refusal = "needs the notes:write scope"
 
+# Also read the data back, to show that a denied call changed nothing. In args above, use
+# "hello {unique}", which gets a new ID for every call.
+# [tool.effect]
+# token = "auditor"                    # a test user who sees what every user writes
+# tool = "list_notes"
+# marker = "hello {unique}"
+
 [[tool]]
 name = "read_note"
 allow = ["alice", "bob"]
