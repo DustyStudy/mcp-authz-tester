@@ -3,4 +3,5 @@ COPY requirements.txt /app/requirements.txt
 RUN pip install --no-cache-dir --require-hashes -r /app/requirements.txt
 COPY server.py /app/server.py
 USER 65534
+HEALTHCHECK --interval=5s --retries=12 CMD ["python", "-c", "import socket; socket.create_connection((\"127.0.0.1\", 8000), 3).close()"]
 CMD ["python", "/app/server.py"]
