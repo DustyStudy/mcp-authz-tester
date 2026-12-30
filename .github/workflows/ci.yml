@@ -104,6 +104,9 @@ jobs:
       - name: Run the README demo
         run: python examples/demo.py
 
+      - name: Run the call order demo
+        run: python examples/order_demo.py
+
   action:
     name: Action
     runs-on: ubuntu-latest

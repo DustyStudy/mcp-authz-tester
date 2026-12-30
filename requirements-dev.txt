@@ -192,6 +192,17 @@ cryptography==51.0.1 \
     --hash=sha256:f9c18c710877eb0207015c39cc5bb13d923072e3410fa21c0f8dbccd78ca4ef7 \
     --hash=sha256:fe98363c62de07fa9ac1644432df4981eeefede15d14284b75dd365493b0a4dd
     # via pyjwt
+dogwood-aws==1.2.0 \
+    --hash=sha256:0b97b0f63a1604abedf4ded44715b9e89ab6c061a4b85c923b760d1a362b57ba \
+    --hash=sha256:2d0c09e71bd9a936cf8eab5201ea7f786b8cbc540e5731cb19b9fa20c98ad8da \
+    --hash=sha256:53e4c3f6c7833a20dcdf6e4a8045a4ecc11f1e7fa21948a0c065cb2ac3884547 \
+    --hash=sha256:a4e31cd9ed249e744530bc208dfacbb1a5d0249c22791dde579b21c101d2262e \
+    --hash=sha256:b7409763e754ba71b7f0d357ad053e868de5020e2dc417306c5a0544e8972176 \
+    --hash=sha256:c3912c58bc76250882d46d32bacca311ba6a2bc4a4a2111de3b3baa0ac4ede74 \
+    --hash=sha256:d7dc7da63e345be3d7dbd79e849be625338814a0f6de6a65fda3212adcebe467 \
+    --hash=sha256:d8c213ecb14f032d6adffa7afd0ece0acc72addb96d2fd0b0c2a2b765ab8d960 \
+    --hash=sha256:e80594aab6563f145e961c8d92410233735564df404a6082a49e8f26dc4812b0
+    # via mcp-authz-tester (pyproject.toml)
 h11==0.16.0 \
     --hash=sha256:4e35b956cf45792e4caa5885e69fba00bdbc6ffafbfa020300e549b208ee5ff1 \
     --hash=sha256:63cf8bbe7522de3bf65932fda1d9c2772064ffb3dae62d55932da54b31cb6c86

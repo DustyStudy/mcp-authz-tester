@@ -240,7 +240,7 @@ def test_bad_token_accepted_only_after_the_real_one_was_seen():
     good = jwt.encode({"sub": "x"}, "k" * 32)
     seen = []
 
-    async def call(_url, token, _check):
+    async def call(_url, token, _check, _session_header):
         reply = checks.Reply.EXPOSED if token == good or (token and seen) else None
         if token == good:
             seen.append(token)
