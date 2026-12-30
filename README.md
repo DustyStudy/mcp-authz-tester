@@ -139,6 +139,8 @@ steps:
 
 - Access tokens usually expire within the hour, so fetch fresh ones from your identity provider in an earlier step instead of storing them. Mask each one with `echo "::add-mask::$TOKEN"` before you write it to `$GITHUB_ENV`, or later steps show it in the log. An expired JWT gives `INCONCLUSIVE`, never `PASS`.
 - Alerts need a public repository or GitHub Advanced Security. Without either, set `upload-sarif: "false"`: the job still fails, and the log shows the results.
+- An alert closes when its check passes again. An `INCONCLUSIVE` result, such as an outage, keeps it open.
+- The upload step may warn about an "inconsistent fingerprint value". It is harmless: the tester sets its own fingerprints, so that each alert keeps following the same check.
 - The config decides which variables are sent to which server, so anyone who can edit it can take the tokens. Run the Action on pushes to a protected branch or on deployments, not on pull requests, and never with `pull_request_target` on a pull request's code.
 
 [`action.yml`](action.yml) lists every input and output. Other CI systems can run `mcp-authz-tester authz.toml --sarif results.sarif`.
