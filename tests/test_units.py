@@ -8,7 +8,7 @@ from mcp import MCPError
 
 from mcp_authz_tester import checks, cli
 from mcp_authz_tester.checks import Reply, Result, Verdict, _failure, _verdict
-from mcp_authz_tester.config import Check, Config, ConfigError, load
+from mcp_authz_tester.config import Check, Config, ConfigError, add_deployed, load
 
 P, F, I = Verdict.PASS, Verdict.FAIL, Verdict.INCONCLUSIVE  # noqa: E741
 
@@ -335,3 +335,53 @@ def test_wrong_identity_stops_the_run_before_any_call(write, monkeypatch, capsys
     monkeypatch.setattr("sys.argv", ["mcp-authz-tester", str(path)])
     assert cli.main() == 2
     assert "expected identity" in capsys.readouterr().err
+
+
+POLICY = """
+url = "https://mcp.example.com/mcp"
+roles = ["a"]
+[tokens]
+a = "TOKEN_A"
+[[tool]]
+name = "t"
+allow = ["a"]
+untested = "reads only"
+"""
+
+
+def test_deployed_tools_are_read(write, tmp_path):
+    path = tmp_path / "tools.txt"
+    path.write_bytes(b"\xef\xbb\xbfread_note\r\n\r\n  add note \r\nread_note")
+    config = add_deployed(load(write(POLICY)), path)
+    assert config.deployed == {"read_note", "add note"}
+    assert config.deployed_sha256 == hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize(
+    ("config", "content", "message"),
+    [
+        (POLICY, b" \n\n", "empty"),
+        (POLICY, b'{"tools": []}', "not JSON"),
+        (POLICY, b'"read_note"\n', "not JSON"),
+        (POLICY, "read_note".encode("utf-16"), "cannot read"),
+        (POLICY, None, "cannot read"),
+        (GOOD, b"read_note", "needs an access policy"),
+    ],
+)
+def test_unusable_deployed_tools_stop_the_run(
+    write, tmp_path, monkeypatch, capsys, config, content, message
+):
+    path = tmp_path / "tools.txt"
+    if content is not None:
+        path.write_bytes(content)
+    monkeypatch.setattr(cli, "run", lambda _: pytest.fail("the server was called"))
+    monkeypatch.setattr("sys.argv", ["x", str(write(config)), f"--deployed-tools={path}"])
+    assert cli.main() == 2
+    assert message in capsys.readouterr().err
+
+
+def test_empty_deployed_tools_path_is_an_error_and_not_skipped(write, monkeypatch, capsys):
+    monkeypatch.setattr(cli, "run", lambda _: pytest.fail("the server was called"))
+    monkeypatch.setattr("sys.argv", ["x", str(write(POLICY)), "--deployed-tools="])
+    assert cli.main() == 2
+    assert "cannot read" in capsys.readouterr().err

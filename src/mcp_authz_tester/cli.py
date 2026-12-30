@@ -12,7 +12,7 @@ from pathlib import Path
 from urllib.parse import urlsplit
 
 from mcp_authz_tester.checks import Result, Verdict, run
-from mcp_authz_tester.config import ConfigError, load
+from mcp_authz_tester.config import ConfigError, add_deployed, load
 from mcp_authz_tester.evidence import to_evidence, to_markdown
 from mcp_authz_tester.sarif import to_sarif
 
@@ -43,6 +43,12 @@ def main() -> int:
     parser.add_argument(
         "--expect-url", metavar="URL", help="send no token unless the config names this exact URL"
     )
+    parser.add_argument(
+        "--deployed-tools",
+        type=Path,
+        metavar="FILE",
+        help="also compare the policy with this list of tool names, one on each line",
+    )
     options = parser.parse_args()
     for old in (options.sarif, options.json, options.summary):
         if old and old.is_file():  # or a run that stops early would leave the last run's report
@@ -52,6 +58,8 @@ def main() -> int:
         config = load(options.config)
         if options.expect_url is not None and config.url != options.expect_url:
             raise ConfigError("url is not the expected one, so no token was sent")
+        if options.deployed_tools is not None:
+            config = add_deployed(config, options.deployed_tools)
         if not options.deployment.isprintable():
             raise ConfigError("the deployment ID must not hold line breaks or control characters")
     except ConfigError as e:

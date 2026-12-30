@@ -1,4 +1,5 @@
 import json
+from hashlib import sha256
 from dataclasses import replace
 
 import demo
@@ -15,6 +16,8 @@ from mcp_authz_tester.evidence import to_evidence, to_markdown
 def test_cli_writes_what_was_tested_and_no_secret(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
     argv = ["x", "authz.toml", "--json", "out.json", "--summary", "out.md", "--deployment", "v7"]
+    argv.append("--deployed-tools=tools.txt")
+    (tmp_path / "tools.txt").write_bytes(b"add_note\nread_note\n")
     monkeypatch.setattr("sys.argv", argv)
     with serve() as url:
         tokens = demo.config(url).tokens
@@ -32,6 +35,7 @@ def test_cli_writes_what_was_tested_and_no_secret(tmp_path, monkeypatch):
         assert cli.main() == 2  # and a run that stops early leaves no old report
     assert not list(tmp_path.glob("out.*"))
     assert (first["deployment"], first["server"], first["checks_exit_code"]) == ("v7", url, 0)
+    assert first["deployed_tools_sha256"] == sha256(b"add_note\nread_note\n").hexdigest()
     assert first["totals"] == {"pass": 9, "fail": 0, "inconclusive": 0}
     assert first["policy_coverage"] == {
         "tools": 2,

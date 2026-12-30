@@ -42,6 +42,7 @@ def to_evidence(
         "deployment": deployment or None,
         "server": config.url.partition("?")[0].partition("#")[0],
         "config_sha256": config.sha256,
+        "deployed_tools_sha256": config.deployed_sha256 or None,
         "checks_exit_code": code,
         "totals": {v.lower(): sum(r.verdict is v for r in results) for v in Verdict},
         "policy_coverage": {

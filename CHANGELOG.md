@@ -2,6 +2,12 @@
 
 What changed in each release, and what to do when you upgrade.
 
+## Unreleased
+
+- **Deployed tools.** `--deployed-tools FILE`, or `deployed-tools` in the Action, compares the access policy with the names of the tools you deployed, so `coverage` also finds a tool that is hidden from every role. See [Deployed tools](README.md#deployed-tools).
+
+Existing config files work unchanged, and check IDs stay the same.
+
 ## v0.3.0 (2026-12-30)
 
 - **Token identity.** `[claims.NAME]` lists claims a token must have, such as `sub` or a tenant. If one doesn't match, the run stops with exit code 2 before any call. See [Test your server](README.md#test-your-server).
