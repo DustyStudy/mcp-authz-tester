@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import asyncio
+import contextlib
 import json
 import logging
 import sys
@@ -24,6 +25,10 @@ def report(results: list[Result]) -> int:
     return 1 if count[Verdict.FAIL] else 2 if count[Verdict.INCONCLUSIVE] else 0
 
 
+def _optional(value: str) -> Path | None:
+    return Path(value) if value else None  # an unset variable, such as GITHUB_STEP_SUMMARY
+
+
 def main() -> int:
     for stream in (sys.stdout, sys.stderr):  # a Windows pipe may not hold every character
         stream.reconfigure(errors="backslashreplace")
@@ -31,12 +36,18 @@ def main() -> int:
     parser.add_argument("config", type=Path, help="TOML file naming the server, tokens and checks")
     parser.add_argument("--sarif", type=Path, metavar="FILE", help="also write SARIF 2.1.0")
     parser.add_argument("--json", type=Path, metavar="FILE", help="also write the evidence report")
-    parser.add_argument("--summary", type=Path, metavar="FILE", help="also write it as Markdown")
+    parser.add_argument(
+        "--summary", type=_optional, metavar="FILE", help="also write it as Markdown"
+    )
     parser.add_argument("--deployment", default="", metavar="ID", help="ID to put in the report")
     parser.add_argument(
         "--expect-url", metavar="URL", help="send no token unless the config names this exact URL"
     )
     options = parser.parse_args()
+    for old in (options.sarif, options.json, options.summary):
+        if old and old.is_file():  # or a run that stops early would leave the last run's report
+            with contextlib.suppress(OSError):  # writing it will fail too, and say so
+                old.unlink()
     try:
         config = load(options.config)
         if options.expect_url is not None and config.url != options.expect_url:

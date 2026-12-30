@@ -34,7 +34,7 @@ def to_evidence(
         for tool in config.tools
     ]
     cells = [cell for tool in policy for cell in tool["roles"].values()]
-    tested = [cell for cell in cells if cell["verdict"] != NOT_TESTED]
+    tested = [cell for cell in cells if cell["verdict"] in (Verdict.PASS, Verdict.FAIL)]
     return {
         "schema_version": 1,
         "tester_version": version("mcp-authz-tester"),
@@ -42,11 +42,13 @@ def to_evidence(
         "deployment": deployment or None,
         "server": config.url.partition("?")[0].partition("#")[0],
         "config_sha256": config.sha256,
-        "exit_code": code,
+        "checks_exit_code": code,
         "totals": {v.lower(): sum(r.verdict is v for r in results) for v in Verdict},
         "policy_coverage": {
             "tools": len(policy),
-            "tools_tested": sum(tool.marker is not None for tool in config.tools),
+            "tools_fully_tested": sum(
+                all(cell in tested for cell in tool["roles"].values()) for tool in policy
+            ),
             "permissions": len(cells),
             "permissions_tested": len(tested),
             "refusals_tested": sum(not cell["may_call"] for cell in tested),

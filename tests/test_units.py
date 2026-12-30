@@ -114,6 +114,7 @@ def test_good_config_loads_and_hides_tokens(write):
             "nested|cannot read",
         ),
         ("https://", "ftp://", "url must be"),
+        ('b = "TOKEN_B"', '"b\\nc" = "TOKEN_B"', "token names"),
         ('marker = "done"', 'marker = "done"\nrefusal = ""', "refusal must be"),
         ('marker = "done"', 'marker = "done"\nrefusal = "not done"', "hold each other"),
         (

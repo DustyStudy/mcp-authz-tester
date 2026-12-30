@@ -81,6 +81,8 @@ def load(path: Path) -> Config:
     names = doc.get("tokens")
     if not isinstance(names, dict) or not names:
         raise ConfigError("[tokens] must map each token name to an environment variable")
+    if not all(name.isprintable() for name in names):
+        raise ConfigError("token names must not hold line breaks or control characters")
     tokens = {name: _token(name, variable) for name, variable in names.items()}
     entries, policy = _tables(doc, "check"), _tables(doc, "tool")
     if not entries and not policy:

@@ -80,7 +80,11 @@ runs:
         rm -f "$sarif" "$report"
         options=(--sarif "$sarif" --json "$report" --summary "$GITHUB_STEP_SUMMARY")
         options+=("--deployment=$DEPLOYMENT")
-        [ "$EXPECTED_URL" = any ] || options+=("--expect-url=$EXPECTED_URL")
+        if [ "$EXPECTED_URL" = any ]; then
+          echo "::notice::expected-url is not set, so the config decides where the tokens go"
+        else
+          options+=("--expect-url=$EXPECTED_URL")
+        fi
         code=0
         "$bin/python" -I -m mcp_authz_tester.cli "${options[@]}" -- "$CONFIG" || code=$?
         echo "code=$code" >> "$GITHUB_OUTPUT"

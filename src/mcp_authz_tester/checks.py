@@ -11,6 +11,7 @@ import base64
 import hashlib
 import json
 import time
+from collections import Counter
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Any
@@ -51,13 +52,7 @@ class Result:
     check: Check
     verdict: Verdict
     detail: str
-
-    @property
-    def id(self) -> str:
-        """The same for the same check in every run, wherever it is in the config file."""
-        c = self.check
-        parts = json.dumps([c.kind, c.tool, c.args, c.allowed, c.denied], default=str)
-        return hashlib.sha256(parts.encode()).hexdigest()
+    id: str = ""  # the same in every run, wherever the check is in the config file
 
 
 async def run(config: Config) -> list[Result]:
@@ -71,7 +66,21 @@ async def run(config: Config) -> list[Result]:
         results.append(await _judge_coverage(config))
     for tool in config.tools:
         results += await _judge_tool(config, tool)
-    return results
+    return _with_ids(results)
+
+
+def _with_ids(results: list[Result]) -> list[Result]:
+    seen: Counter[str] = Counter()
+    numbered = []
+    for r in results:
+        c = r.check
+        # The order of a policy's allow list means nothing, so an access check leaves it out.
+        allowed = None if c.kind == "access" else c.allowed
+        parts = json.dumps([c.kind, c.tool, c.args, allowed, c.denied], sort_keys=True, default=str)
+        name = hashlib.sha256(parts.encode()).hexdigest()
+        seen[name] += 1  # the same call may be checked for two texts
+        numbered.append(replace(r, id=name if seen[name] == 1 else f"{name}-{seen[name]}"))
+    return numbered
 
 
 async def _judge(config: Config, check: Check) -> tuple[Verdict, str]:
@@ -201,7 +210,7 @@ async def _judge_coverage(config: Config) -> Result:
         return Result(check, Verdict.INCONCLUSIVE, detail)
     refusals = sum(len(config.roles) - len(t.allow) for t in config.tools if t.marker is not None)
     detail = f"the policy lists every tool offered to its roles ({len(offered)})"
-    detail += f" and tests {refusals} refusal{'' if refusals == 1 else 's'}"
+    detail += f", with {refusals} refusal{'' if refusals == 1 else 's'} to test"
     if untested := [tool.name for tool in config.tools if tool.marker is None]:
         detail += f". Listed as untested: {_show(untested)}"
     return Result(check, Verdict.PASS, detail)
@@ -246,9 +255,10 @@ def _show(names: list[str], config: Config | None = None) -> str:
 def _reason(check: Check, reply: Reply) -> str:
     """How much is known about why the denied call was refused."""
     if check.refusal:
-        return (
-            ", without the expected refusal text" if reply in (Reply.REFUSED, Reply.EMPTY) else ""
+        unexplained = reply is Reply.REFUSED or (
+            reply is Reply.EMPTY and check.kind == "cross_user"
         )
+        return ", without the expected refusal text" if unexplained else ""
     return " (reason not checked)" if reply is Reply.REFUSED else ""
 
 
@@ -338,7 +348,8 @@ def _reply(result: Any, check: Check) -> tuple[Reply, str]:
         if result.is_error:
             return Reply.LEAKED, ""
         return Reply.EXPOSED, " together with the refusal text" if refused else ""
-    if refused:
+    # A call that succeeded may have taken effect, whatever its text says. Reading data is safe.
+    if refused and (result.is_error or check.kind == "cross_user"):
         return Reply.DENIED, ""
     return (Reply.REFUSED, " by the tool") if result.is_error else (Reply.EMPTY, "")
 
@@ -355,9 +366,9 @@ def _failure(error: Exception, status: int, check: Check) -> tuple[Reply, str]:
     code = error.code if isinstance(error, MCPError) else None
     # Servers that hide a tool from a caller answer "unknown tool" with INVALID_PARAMS. No other
     # code counts, because the client makes up its own for timeouts, bad JSON and lost connections.
+    if 0 < status < 500 and check.refusal and check.refusal in text:
+        return Reply.DENIED, ""
     if code == INVALID_PARAMS and 0 < status < 500:
-        if check.refusal and check.refusal in text:
-            return Reply.DENIED, ""
         return Reply.REFUSED, f" with MCP error {code}"
     http = f"HTTP {status}, " if status >= 400 else ""
     mcp = f" {code}" if code is not None else ""

@@ -31,7 +31,7 @@ PASS          cross_user  read_note: the call with the denied token 'bob' was re
 PASS          token       read_note: the call with no token got HTTP 401
 PASS          token       read_note: the call with an altered token got HTTP 401
 PASS          token       read_note: the call with an unsigned token (alg none) got HTTP 401
-PASS          coverage    tools/list: the policy lists every tool offered to its roles (2) and tests 1 refusal. Listed as untested: 'read_note'
+PASS          coverage    tools/list: the policy lists every tool offered to its roles (2), with 1 refusal to test. Listed as untested: 'read_note'
 PASS          access      add_note: 'alice' is not allowed, and the call was refused with the expected text
 PASS          access      add_note: 'bob' is allowed, and the call returned the marker
 9 pass, 0 fail, 0 inconclusive
@@ -77,7 +77,7 @@ mcp-authz-tester authz.toml
 
 `marker` is a piece of text that only a successful call returns, such as a phrase from the test user's note. It must not appear in the tool name or the arguments, because refusals often repeat them.
 
-`refusal` is a piece of text that only an authorization error returns, such as `"needs the notes:write scope"`. It is optional for `scope` and `cross_user` checks and `[[tool]]` entries, and worth setting: without it, any tool error counts as a refusal, also one from a broken test record. With it, only that text or an HTTP 403 does.
+`refusal` is a piece of text that only an authorization error returns, such as `"needs the notes:write scope"`. It is optional for `scope` and `cross_user` checks and `[[tool]]` entries, and worth setting: without it, any tool error counts as a refusal, also one from a broken test record. With it, only an error with that text or an HTTP 403 does.
 
 For the `audience` check, the denied token needs a different `aud` and every scope the allowed token has. Otherwise the server could be refusing it for its scopes.
 
@@ -120,7 +120,7 @@ These replies count as a refusal:
 - `audience`: only HTTP 401. A 403 says the token was accepted but lacks a permission.
 - `token`: HTTP 401 or 403, a tool error or MCP error `-32602`.
 - `scope`, `access` and `cross_user`: a tool error, HTTP 403 or MCP error `-32602`, in reply to the tool call. Other MCP error codes can also mean an outage, so they give `INCONCLUSIVE`.
-- With `refusal` set: only a reply that holds that text, or HTTP 403. Without it, the output says `reason not checked` after a tool error.
+- With `refusal` set: only an error that holds that text, with any MCP error code, or HTTP 403. For `cross_user`, a normal result with the text counts too, because "not found" is often one. Without it, the output says `reason not checked` after a tool error.
 
 The exit code is 0 when every check passes, 1 when any fails, and 2 when any is inconclusive or the config is unusable, so a CI job never goes green on a check that didn't run.
 
@@ -130,7 +130,8 @@ The exit code is 0 when every check passes, 1 when any fails, and 2 when any is 
 
 - the server, the `--deployment` ID you give, and the SHA-256 of the config file
 - a verdict, a reason and a stable ID for every check
-- for each tool in the policy, whether each role may call it, and whether that was tested
+- for each tool in the policy, whether each role may call it, and the verdict, or `NOT_TESTED`
+- how many permissions got a `PASS` or `FAIL`; an inconclusive one doesn't count as tested
 
 It holds no tokens, markers, arguments or response text. It isn't signed, so store it where only your pipeline can write.
 

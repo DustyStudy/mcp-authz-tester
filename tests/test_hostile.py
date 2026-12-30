@@ -351,8 +351,9 @@ UNKNOWN = {"error": {"code": -32602, "message": "x", "data": {"why": ["not allow
     ("reply", "expected"),
     [
         (text("You are not allowed to", is_error=True), Verdict.PASS),
-        (text("You are not allowed to"), Verdict.PASS),
         (UNKNOWN, Verdict.PASS),
+        ({"error": {"code": -32003, "message": "not allowed"}}, Verdict.PASS),
+        ({"error": {"code": -32003, "message": "busy"}}, Verdict.INCONCLUSIVE),
         ((403, {}, b""), Verdict.PASS),
         (text("KeyError: 'fixture'", is_error=True), Verdict.INCONCLUSIVE),
         (text("nothing found"), Verdict.INCONCLUSIVE),
@@ -369,6 +370,15 @@ def test_only_the_expected_refusal_counts(kind, reply, expected):
         check = Check(kind, "approve", "good", "bad", "SECRET", refusal="not allowed")
         [result] = run(denied_call(reply), (check,))
     assert result.verdict is expected
+
+
+@pytest.mark.parametrize(
+    ("kind", "expected"), [("scope", Verdict.INCONCLUSIVE), ("cross_user", Verdict.PASS)]
+)
+def test_refusal_text_in_a_successful_reply_counts_only_for_reading(kind, expected):
+    check = Check(kind, "approve", "good", "bad", "SECRET", refusal="not allowed")
+    done = text("Approved. You are not allowed to undo this.")
+    assert run(denied_call(done), (check,))[0].verdict is expected
 
 
 def test_refusal_text_that_success_also_returns_proves_nothing():
