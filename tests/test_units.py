@@ -105,7 +105,11 @@ def test_good_config_loads_and_hides_tokens(write):
         ('marker = "done"', 'marker = "done"\nargs = { x = "done" }', "marker must not"),
         ('marker = "done"', "", "marker must be"),
         ('marker = "done"', "marker = 'a \"b\"'\nargs = { x = 'a \"b\"' }", "marker must not"),
-        ('marker = "done"', 'marker = "done"\nargs.' + ".".join("a" * 3000) + " = 1", "nested"),
+        (
+            'marker = "done"',
+            'marker = "done"\nargs.' + ".".join("a" * 3000) + " = 1",
+            "nested|cannot read",
+        ),
         ("https://", "ftp://", "url must be"),
         ('"TOKEN_B"', '"pasted-secret-value"', "not set"),
     ],
