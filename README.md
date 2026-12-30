@@ -10,6 +10,40 @@ Signing users in is only half of MCP security. The server must also reject token
 
 [Quick start](#quick-start) · [Test your server](#test-your-server) · [Access policy](#access-policy) · [Results](#results) · [Evidence](#evidence) · [GitHub Action](#github-action) · [Tested with](#tested-with) · [Limits](#limits)
 
+A 108-second film (narrated):
+
+https://github.com/user-attachments/assets/31483f7d-b674-4036-94a0-6d8646f95d1f
+
+<details>
+<summary>Transcript</summary>
+
+When an AI assistant works for you, it carries a token. The token says who you are. Alice can look up invoices. That's
+her job. Approving payments is not. But it worked. She signed in correctly. The server just never asked what she's
+allowed to do.
+
+MCP servers give AI assistants their tools. This proves that yours says no, when it should.
+
+First, you write down who may use each tool. Then it makes the real calls, as every role. For each tool, the refusals go
+first. Alice's payment goes through. That's a fail. So you fix the server, and run it again. This time, she's turned
+away.
+
+But a call can also fail because something broke. That isn't security. It's luck. So tell it the refusal you expect.
+Then a random error won't pass.
+
+Next, tokens no server should take. None at all. Altered. Unsigned. Or made for another service.
+
+Then one day, someone adds a tool. And nobody decided who may use it. In CI, that fails the build, until somebody does.
+
+It's been run against three open source MCP servers, with real sign-in tokens. It only tests the calls you list. And it
+can't find a tool that's hidden from every role.
+
+Free, and open source. Don't hope it says no. Prove it.
+
+The coins and slots are an illustration. The tester results come from real runs at commit 76e000a, against a small
+example server built for the film. The three open-source servers are the ones under [Tested with](#tested-with).
+
+</details>
+
 ## Quick start
 
 You need Python 3.12 or newer. The demo runs locally, with no account, API key or model.
