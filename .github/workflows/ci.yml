@@ -47,12 +47,26 @@ jobs:
           egress-policy: block
           allowed-endpoints: >
             api.github.com:443
+            files.pythonhosted.org:443
             github.com:443
+            objects.githubusercontent.com:443
+            pypi.org:443
+            release-assets.githubusercontent.com:443
 
       - name: Checkout repository
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      # The second install is this repo itself: --no-deps, so nothing unpinned is downloaded.
+      - name: Install
+        run: |
+          pip install --quiet --require-hashes -r requirements-dev.txt
+          pip install --quiet --no-deps --no-build-isolation .
 
       # Every tracked shell script.
       - name: shellcheck
