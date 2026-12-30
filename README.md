@@ -126,9 +126,13 @@ A token for the wrong user can make a refusal look right. Say who each token mus
 [claims.alice]                  # a name from [tokens]
 sub = "alice"
 tenant = "acme"
+
+[claims.bob]
+sub = "bob"
+"https://example.com/org" = "acme" # quote a name with dots or colons
 ```
 
-Each claim must have exactly that value, or be a list that holds it. This works for JWTs and top-level claims only. It catches a mix-up in your pipeline and doesn't verify the signature. Error messages name the claim, never its value.
+List every token, above all the ones that must be refused, because one without an entry is not compared. If you test with several issuers, add `iss`. Each claim must have exactly that value, or be a list that holds it. This works for JWTs and top-level claims only. It catches a mix-up in your pipeline and doesn't verify the signature. Error messages name the claim, never its value.
 
 ## Access policy
 

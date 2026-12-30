@@ -116,7 +116,8 @@ def load(path: Path) -> Config:
     if not all(name.isprintable() for name in names):
         raise ConfigError("token names must not hold line breaks or control characters")
     tokens = {name: _token(name, variable) for name, variable in names.items()}
-    _identities(doc.get("claims", {}), tokens)
+    if "claims" in doc:
+        _identities(doc["claims"], tokens)
     entries, policy = _tables(doc, "check"), _tables(doc, "tool")
     ordered = _tables(doc, "sequence")
     if not entries and not policy and not ordered:
@@ -321,7 +322,7 @@ def _token(name: str, variable: Any) -> str:
 def _identities(expected: Any, tokens: dict[str, str]) -> None:
     """Stop before any call if a token is not for the user the config says it is for."""
     # Values are never echoed: they come from a token, or someone may have pasted one here.
-    if not isinstance(expected, dict) or not set(expected) <= set(tokens):
+    if not isinstance(expected, dict) or not expected or not set(expected) <= set(tokens):
         raise ConfigError("claims must be tables named after [tokens], such as [claims.alice]")
     for name, wanted in expected.items():
         if not isinstance(wanted, dict) or not wanted:
@@ -342,8 +343,8 @@ def _identities(expected: Any, tokens: dict[str, str]) -> None:
                 for item in (held if isinstance(held, list) else [held])
             ):
                 raise ConfigError(
-                    f"token {name!r} is for another identity: its claim {ascii(claim)} is missing "
-                    "or has another value"
+                    f"token {name!r} does not have the expected identity: its claim {ascii(claim)} "
+                    "is missing or has another value or type"
                 )
 
 

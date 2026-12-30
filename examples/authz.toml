@@ -14,6 +14,8 @@ bob = "BOB_TOKEN"                      # a second user, with the write scope
 # Who a token must be for. If it is for someone else, the run stops before any call.
 # [claims.alice]
 # sub = "alice"
+# [claims.bob]
+# sub = "bob"
 
 # A token issued for another service must be rejected.
 [[check]]

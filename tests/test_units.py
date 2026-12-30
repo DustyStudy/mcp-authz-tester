@@ -282,10 +282,13 @@ def test_nothing_is_sent_when_an_option_does_not_fit(write, monkeypatch, capsys,
     ("wanted", "problem"),
     [
         ('sub = "alice"\ntenant = 1\ngroups = "staff"\n"https://x.example/org" = "acme"', None),
-        ('sub = "bob"', "another identity"),
-        ('org = "acme"', "another identity"),
-        ("tenant = true", "another identity"),  # Python takes true for 1
-        ('groups = "sta"', "another identity"),
+        ('sub = "bob"', "expected identity"),
+        ('org = "acme"', "expected identity"),
+        ('sub = "alice"\ntenant = 2', "claim 'tenant'"),  # every claim counts
+        ('sub = "Alice"', "expected identity"),
+        ('"a\\nb" = 1', r"claim 'a\\nb'"),
+        ("tenant = true", "expected identity"),  # Python takes true for 1
+        ('groups = "sta"', "expected identity"),
         ("", "at least one claim"),
         ('sub = ""', "must be text"),
         ("nested.sub = 1", "must be text"),
@@ -308,6 +311,7 @@ def test_token_must_be_for_the_expected_identity(write, monkeypatch, wanted, pro
     ("text", "problem"),
     [
         ('[claims.a]\nsub = "alice"', "not a JWT"),
+        ("[claims]", "named after"),
         ('[claims.pasted-secret-value]\nsub = "alice"', "named after"),
     ],
 )
@@ -317,10 +321,17 @@ def test_claims_that_cannot_be_compared_are_refused(write, text, problem):
     assert "secret" not in str(e.value)
 
 
+def test_every_token_with_claims_is_compared(write, monkeypatch):
+    for variable, user in (("TOKEN_A", "alice"), ("TOKEN_B", "mallory")):
+        monkeypatch.setenv(variable, jwt.encode({"sub": user}, "k" * 32))
+    with pytest.raises(ConfigError, match="token 'b'"):
+        load(write(GOOD + '[claims.a]\nsub = "alice"\n[claims.b]\nsub = "bob"'))
+
+
 def test_wrong_identity_stops_the_run_before_any_call(write, monkeypatch, capsys):
     monkeypatch.setenv("TOKEN_A", jwt.encode({"sub": "bob"}, "k" * 32))
     monkeypatch.setattr(cli, "run", lambda _: pytest.fail("a call was made"))
     path = write(GOOD + '[claims.a]\nsub = "alice"')
     monkeypatch.setattr("sys.argv", ["mcp-authz-tester", str(path)])
     assert cli.main() == 2
-    assert "another identity" in capsys.readouterr().err
+    assert "expected identity" in capsys.readouterr().err
