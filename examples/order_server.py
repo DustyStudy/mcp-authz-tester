@@ -1,7 +1,7 @@
 """A small MCP server whose rules on call order are Dogwood policies, run by AWS's own engine.
 
 The strict server keeps one history per user, and its policy waits for the approval's answer. The
-weak one makes two mistakes: one in the policy, one in how it keeps the history. Local
+weak one makes three mistakes: two in the policy, one in how it keeps the history. Local
 use only: AWS calls this engine a reference, not one for production.
 """
 
@@ -43,6 +43,8 @@ when temporal {
 """
 # Mistake 1: a request matches as soon as someone asks, before anyone approves.
 WEAK_RULES = RULES.replace('"approve_deletion"::response', '"approve_deletion"::request')
+# Mistake 2: an approval for one customer allows the deletion of any other.
+WEAK_RULES = WEAK_RULES.replace("input.customer: context.input.customer", "")
 TOOLS = {
     "read_customer": "customer",
     "send_email": "text",
@@ -74,7 +76,7 @@ class Policy:
     def record(self, kind: str, tool: str, args: dict[str, str], session: str) -> bool:
         """Add the event to the caller's history. For a request, also whether it is allowed."""
         user = get_access_token().subject
-        # Mistake 2: the caller picks the session, so a new one starts with an empty history.
+        # Mistake 3: the caller picks the session, so a new one starts with an empty history.
         key = (user, session if self.weak else "")
         now = int(time.time())
         event = {

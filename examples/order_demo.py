@@ -13,9 +13,16 @@ from mcp_authz_tester.config import Check, Config, Sequence
 C7 = {"customer": "c7"}
 
 
-def _rule(rule: str, step: Check, tool: str, args: dict[str, str], marker: str) -> Sequence:
+def _rule(
+    rule: str,
+    step: Check,
+    tool: str,
+    args: dict[str, str],
+    marker: str,
+    other_args: dict[str, str] | None = None,
+) -> Sequence:
     check = Check("sequence", tool, "agent", "", marker, args, 1, REFUSAL, (step,))
-    return Sequence(rule, check, bypass=True)
+    return Sequence(rule, check, bypass=True, other_args=other_args)
 
 
 RULES = (
@@ -32,6 +39,7 @@ RULES = (
         "delete_customer",
         C7,
         "Customer deleted",
+        {"customer": "c8"},
     ),
 )
 

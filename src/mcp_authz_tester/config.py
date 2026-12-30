@@ -35,7 +35,7 @@ _TOKEN_CHECK = {"kind", "tool", "args", "allowed", "expired", "marker"}
 _EFFECT = {"token", "tool", "args", "marker", "wait"}
 _TOOL = {"name", "allow", "args", "marker", "refusal", "effect"}
 _UNTESTED_TOOL = {"name", "allow", "untested"}
-_SEQUENCE = {"rule", "token", "steps", "tool", "args", "marker", "refusal", "bypass"}
+_SEQUENCE = {"rule", "token", "steps", "tool", "args", "marker", "refusal", "bypass", "other_args"}
 _STEP = {"tool", "args", "marker"}
 # Headers the MCP client or the tester sets itself.
 _RESERVED_HEADER = re.compile(
@@ -92,6 +92,7 @@ class Sequence:
     rule: str
     check: Check  # with the steps
     bypass: bool = False  # also try a way around the rule
+    other_args: dict[str, Any] | None = None  # the steps must not allow the call with these
 
 
 @dataclass(frozen=True)
@@ -308,7 +309,16 @@ def _sequence(entry: Any, where: str, tokens: dict[str, str], line: int) -> Sequ
     _text(entry, "refusal", where)
     args, marker, refusal = _call(entry, tool, where)
     check = Check("sequence", tool, token, "", marker, args, line, refusal, tuple(steps))
-    return Sequence(rule, check, bypass)
+    if "other_args" not in entry:
+        return Sequence(rule, check, bypass)
+    if rule != "only_after":
+        raise ConfigError(f"{where}: other_args works only with the rule only_after")
+    other, _, _ = _call({**entry, "args": entry["other_args"]}, tool, f"{where}, other_args")
+    if set(other) != set(args):  # a missing one could be why the call is refused
+        raise ConfigError(f"{where}: other_args must repeat every argument in args")
+    if other == args:
+        raise ConfigError(f"{where}: other_args must differ from args")
+    return Sequence(rule, check, bypass, other)
 
 
 def _separate(
