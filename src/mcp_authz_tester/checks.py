@@ -23,7 +23,7 @@ from mcp import Client, MCPError
 from mcp.client.streamable_http import streamable_http_client
 from mcp.types import ListToolsRequest, ListToolsResult, PaginatedRequestParams
 
-from mcp_authz_tester.config import Check, Config, Sequence, Tool
+from mcp_authz_tester.config import Check, Config, Sequence, Tool, _claims, _decode
 
 TIMEOUT_S = 30.0  # for one tool call, with connecting and closing
 INVALID_PARAMS = -32602
@@ -537,32 +537,6 @@ def _text(value: Any) -> str:
         elif isinstance(value, list):
             stack.extend(value)
     return "\n".join(found)
-
-
-def _decode(token: str) -> tuple[dict[str, Any], dict[str, Any]] | None:
-    """A JWT's header and claims, or None for any other token.
-
-    Unverified: they only describe the operator's own test tokens, and the tester has no key.
-    A JWT library would reject unusual headers, and the token would then pass for an opaque one.
-    """
-    parts = token.split(".")
-    if len(parts) != 3:
-        return None
-    try:
-        header, claims = (
-            json.loads(
-                base64.urlsafe_b64decode(part.rstrip("=") + "=" * (-len(part.rstrip("=")) % 4))
-            )
-            for part in parts[:2]
-        )
-    except (ValueError, RecursionError):
-        return None
-    return (header, claims) if isinstance(header, dict) and isinstance(claims, dict) else None
-
-
-def _claims(token: str) -> dict[str, Any] | None:
-    decoded = _decode(token)
-    return decoded[1] if decoded else None
 
 
 def _not_live(token: str) -> bool:

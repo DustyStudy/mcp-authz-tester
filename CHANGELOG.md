@@ -2,6 +2,10 @@
 
 What changed in each release, and what to do when you upgrade.
 
+## Unreleased
+
+- **Token identity.** `[claims.NAME]` lists claims a token must have, such as `sub` or a tenant. If one doesn't match, the run stops with exit code 2 before any call. See [Test your server](README.md#test-your-server).
+
 ## v0.2.0 (2026-12-30)
 
 - **Call order.** `[[sequence]]` tests that a tool works only after another one, or is blocked after it. With `bypass`, it also tries a new session, or a call made before the approval has answered. See [Call order](README.md#call-order).

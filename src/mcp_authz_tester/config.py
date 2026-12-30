@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import base64
 import hashlib
 import json
 import os
@@ -15,7 +16,17 @@ from urllib.parse import urlsplit
 
 KINDS = ("audience", "scope", "cross_user", "token")
 RULES = ("only_after", "blocked_after")
-_TOP = {"url", "audience", "session_header", "roles", "tokens", "check", "tool", "sequence"}
+_TOP = {
+    "url",
+    "audience",
+    "session_header",
+    "roles",
+    "tokens",
+    "claims",
+    "check",
+    "tool",
+    "sequence",
+}
 _CHECK = {"kind", "tool", "args", "allowed", "denied", "marker"}
 _REFUSAL_KINDS = ("scope", "cross_user")  # an audience or token check is refused by HTTP status
 _TOKEN_CHECK = {"kind", "tool", "args", "allowed", "expired", "marker"}
@@ -105,6 +116,8 @@ def load(path: Path) -> Config:
     if not all(name.isprintable() for name in names):
         raise ConfigError("token names must not hold line breaks or control characters")
     tokens = {name: _token(name, variable) for name, variable in names.items()}
+    if "claims" in doc:
+        _identities(doc["claims"], tokens)
     entries, policy = _tables(doc, "check"), _tables(doc, "tool")
     ordered = _tables(doc, "sequence")
     if not entries and not policy and not ordered:
@@ -304,3 +317,58 @@ def _token(name: str, variable: Any) -> str:
         # Do not echo the value given: someone may have pasted the token itself here.
         raise ConfigError(f"token {name!r}: its environment variable is not set")
     return value
+
+
+def _identities(expected: Any, tokens: dict[str, str]) -> None:
+    """Stop before any call if a token is not for the user the config says it is for."""
+    # Values are never echoed: they come from a token, or someone may have pasted one here.
+    if not isinstance(expected, dict) or not expected or not set(expected) <= set(tokens):
+        raise ConfigError("claims must be tables named after [tokens], such as [claims.alice]")
+    for name, wanted in expected.items():
+        if not isinstance(wanted, dict) or not wanted:
+            raise ConfigError(f"claims of token {name!r} must be a table with at least one claim")
+        claims = _claims(tokens[name])
+        if claims is None:
+            raise ConfigError(f"token {name!r} is not a JWT, so its claims cannot be compared")
+        for claim, value in wanted.items():
+            if not isinstance(value, str | int) or value == "":
+                raise ConfigError(
+                    f"claims of token {name!r}: {ascii(claim)} must be text, a whole number or "
+                    "true or false"
+                )
+            held = claims.get(claim)
+            # Compared with the type, because Python takes true for 1.
+            if not any(
+                type(item) is type(value) and item == value
+                for item in (held if isinstance(held, list) else [held])
+            ):
+                raise ConfigError(
+                    f"token {name!r} does not have the expected identity: its claim {ascii(claim)} "
+                    "is missing or has another value or type"
+                )
+
+
+def _decode(token: str) -> tuple[dict[str, Any], dict[str, Any]] | None:
+    """A JWT's header and claims, or None for any other token.
+
+    Unverified: they only describe the operator's own test tokens, and the tester has no key.
+    A JWT library would reject unusual headers, and the token would then pass for an opaque one.
+    """
+    parts = token.split(".")
+    if len(parts) != 3:
+        return None
+    try:
+        header, claims = (
+            json.loads(
+                base64.urlsafe_b64decode(part.rstrip("=") + "=" * (-len(part.rstrip("=")) % 4))
+            )
+            for part in parts[:2]
+        )
+    except (ValueError, RecursionError):
+        return None
+    return (header, claims) if isinstance(header, dict) and isinstance(claims, dict) else None
+
+
+def _claims(token: str) -> dict[str, Any] | None:
+    decoded = _decode(token)
+    return decoded[1] if decoded else None
