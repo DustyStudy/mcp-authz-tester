@@ -24,7 +24,11 @@ _UNTESTED_TOOL = {"name", "allow", "untested"}
 _SEQUENCE = {"rule", "token", "steps", "tool", "args", "marker", "refusal", "bypass"}
 _STEP = {"tool", "args", "marker"}
 # Headers the MCP client or the tester sets itself.
-_RESERVED_HEADER = re.compile(r"(authorization|cookie|host|connection|accept|content-|mcp-)", re.I)
+_RESERVED_HEADER = re.compile(
+    r"(authorization|cookie|host|connection|accept|content-|mcp-|proxy-|transfer-|te$|trailer|upgrade"
+    r"|origin|user-agent|last-event-id)",
+    re.I,
+)
 
 
 class ConfigError(ValueError):
@@ -129,8 +133,9 @@ def load(path: Path) -> Config:
         _sequence(entry, f"sequence {i}", tokens, line)
         for i, (entry, line) in enumerate(_with_lines(source, "sequence", ordered), 1)
     )
+    _separate(sequences, checks, roles, tokens)
     header = _text(doc, "session_header", "config") if "session_header" in doc else ""
-    if header and (not re.fullmatch(r"[A-Za-z0-9-]+", header) or _RESERVED_HEADER.match(header)):
+    if header and (not re.fullmatch(r"[A-Za-z0-9_-]+", header) or _RESERVED_HEADER.match(header)):
         raise ConfigError("session_header must be the name of a header that MCP does not use")
     digest = hashlib.sha256(content).hexdigest()
     return Config(url, audience, tokens, checks, roles, tools, digest, sequences, header)
@@ -219,6 +224,31 @@ def _sequence(entry: Any, where: str, tokens: dict[str, str], line: int) -> Sequ
     args, marker, refusal = _call(entry, tool, where)
     check = Check("sequence", tool, token, "", marker, args, line, refusal, tuple(steps))
     return Sequence(rule, check, bypass)
+
+
+def _separate(
+    sequences: tuple[Sequence, ...],
+    checks: tuple[Check, ...],
+    roles: tuple[str, ...],
+    tokens: dict[str, str],
+) -> None:
+    """A server may keep history per user, so another test's calls could decide a rule's result."""
+    others = {name for c in checks for name in (c.allowed, c.denied) if name} | set(roles)
+    taken = {tokens[name] for name in others}
+    called: set[tuple[str, str]] = set()
+    for i, sequence in enumerate(sequences, 1):
+        check, token = sequence.check, tokens[sequence.check.allowed]
+        if token in taken:
+            raise ConfigError(
+                f"sequence {i}: use the token of a test user that no check and no role uses"
+            )
+        steps = {(token, step.tool) for step in check.steps}
+        if steps & called:
+            raise ConfigError(
+                f"sequence {i}: an earlier sequence calls one of its steps, so use another test "
+                "user's token"
+            )
+        called |= steps | {(token, check.tool)}
 
 
 def _names(table: dict[str, Any], key: str, where: str, known: Collection[str]) -> tuple[str, ...]:

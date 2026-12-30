@@ -157,7 +157,7 @@ session_header = "x-amzn-bedrock-agentcore-policy-session-id"
 
 [[sequence]]
 rule = "blocked_after"          # or "only_after"
-token = "alice"
+token = "agent"                 # a test user that no check and no role uses
 steps = [{ tool = "read_customer", args = { customer = "c7" }, marker = "Plan:" }]
 tool = "send_email"
 args = { text = "hello" }
@@ -171,7 +171,7 @@ bypass = true                   # also try the way around, default false
 | `blocked_after` | the call after the steps | the call without them | the same call from a new session |
 | `only_after` | the call without the steps | the call after them | the call while the last step is still running |
 
-The demo runs two such rules as [Dogwood](https://github.com/dogwood-policy/dogwood) policies in AWS's own engine, on your computer. The weak policies pass Dogwood's validation and block the plain attempt, but not the way around it:
+The demo runs two such rules as [Dogwood](https://github.com/dogwood-policy/dogwood) policies in AWS's own engine, on your computer. The weak server blocks the plain attempt, but not the way around it. It makes two mistakes: its deletion policy accepts a request for approval, which Dogwood's validation can't know is wrong, and it lets the caller choose the session that history is kept in:
 
 ```bash
 pip install "dogwood-aws>=1.2,<2"
@@ -179,14 +179,14 @@ python examples/order_demo.py
 ```
 
 ```text
-Strict policies
+Strict server
 PASS          sequence    send_email: the call after 'read_customer' was refused with the expected text
 PASS          sequence    send_email: the call in a new session after 'read_customer' was refused with the expected text
 PASS          sequence    delete_customer: the call without 'approve_deletion' first was refused with the expected text
 PASS          sequence    delete_customer: the call before 'approve_deletion' answered was refused with the expected text
 4 pass, 0 fail, 0 inconclusive
 
-Weak policies
+Weak server
 PASS          sequence    send_email: the call after 'read_customer' was refused with the expected text
 FAIL          sequence    send_email: the call in a new session after 'read_customer' returned the marker
 PASS          sequence    delete_customer: the call without 'approve_deletion' first was refused with the expected text
@@ -195,9 +195,11 @@ FAIL          sequence    delete_customer: the call before 'approve_deletion' an
 ```
 
 - **New session.** If the server keeps history per session and the caller picks the session ID, a new ID clears the history. That is how [temporal policies in Amazon Bedrock AgentCore](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/policy-temporal.html#policy-temporal-security) work, so expect a `FAIL` there. It matters when the agent can choose the ID, and not when a service you trust sets it.
-- **While the step is running.** This finds policies that count a request for approval as an approval. The step has to take at least a second or so. If it answers faster, the result is `INCONCLUSIVE`, so leave `bypass` out for quick tools.
-- With `session_header`, every connection the tester makes, for any check, sends a new random ID in that header. Steps and the call after them share a connection.
-- Use a separate test account for these rules. If the server keeps history per user, calls from an earlier run can still count, and an `only_after` rule may then fail wrongly.
+- **While the step is running.** This finds policies that count a request for approval as an approval. The step has to take between about two and 30 seconds. Outside that, the result is `INCONCLUSIVE`, so leave `bypass` out for quick tools. The tester gives the step half a second to reach the server. If the server records it later than that, the check can pass wrongly.
+- With `session_header`, every connection the tester makes, for any check, sends a new random ID in that header. Steps and the call after them share a connection. Without it, and if the server gives out no MCP session ID, the new-session result is `INCONCLUSIVE`.
+- Use test accounts that nothing else uses. If the server keeps history per user, calls from an earlier run can still count, and an `only_after` rule may then fail wrongly. The config is refused if a check or role uses the same token, or if an earlier sequence calls one of the steps with it.
+- With several steps, `only_after` shows that the call needs something in the list, not that it needs every step or their order.
+- For `blocked_after`, the call must work twice before the steps. A higher limit on the number of calls, refused with the same text, can still look like the rule. Pick a `refusal` text that only this rule returns if you can.
 
 ## Results
 

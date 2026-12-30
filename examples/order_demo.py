@@ -1,4 +1,4 @@
-"""Test two rules about call order, on a server with strict policies and on one with weak ones."""
+"""Test two rules about call order, on a strict server and on a weak one."""
 
 import asyncio
 import sys
@@ -43,7 +43,7 @@ def config(url: str) -> Config:
 
 def main() -> int:
     codes = []
-    for title, weak in (("Strict policies", False), ("Weak policies", True)):
+    for title, weak in (("Strict server", False), ("Weak server", True)):
         print(f"\n{title}")
         with serve(weak) as url:
             codes.append(report(asyncio.run(run(config(url)))))

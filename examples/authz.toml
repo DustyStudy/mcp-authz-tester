@@ -51,7 +51,7 @@ marker = "Q3 budget"
 # Call order: no email may be sent once customer data has been read.
 # [[sequence]]
 # rule = "blocked_after"               # or "only_after": the tool works only after the steps
-# token = "alice"
+# token = "agent"                      # a test user that no check and no role uses
 # steps = [{ tool = "read_customer", args = { customer = "c7" }, marker = "Plan:" }]
 # tool = "send_email"
 # args = { text = "hello" }

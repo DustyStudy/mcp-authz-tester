@@ -30,6 +30,7 @@ INVALID_PARAMS = -32602
 CLOCK_SKEW_S = 300  # servers often accept a token for a few minutes after it expires
 NAMES_SHOWN = 20
 HEAD_START_S = 0.5  # for a step to reach the server before the call that must not overtake it
+SETTLE_S = 0.5  # replies closer together than this do not show which call the server ran first
 
 
 class Verdict(StrEnum):
@@ -194,6 +195,8 @@ async def _judge_sequence(config: Config, sequence: Sequence) -> list[Result]:
             results.append(judge(way, early, after, then))
     else:
         way = f"in a new session after {names}"
+        if first == WORKS:  # again, or a tool that works only once would look like this rule
+            first = await _call(config.url, token, alone, header)
         if first == WORKS:
             then = await _call(config.url, token, check, header)
             results = [judge(after, then, before, first)]
@@ -201,8 +204,13 @@ async def _judge_sequence(config: Config, sequence: Sequence) -> list[Result]:
             detail = f"the call {before} {first[0]}{first[1]}"
             results = [Result(replace(check, denied=after), Verdict.INCONCLUSIVE, detail)]
         if sequence.bypass and results[0].verdict is Verdict.PASS:
-            again = await _call(config.url, token, alone, header)
-            results.append(judge(way, again, before, first))
+            sessions: list[str] = []
+            again = await _call(config.url, token, alone, header, sessions=sessions)
+            result = judge(way, again, before, first)
+            if result.verdict is Verdict.PASS and not header and not sessions:
+                detail = f"the call {way} was not tested: set session_header, as MCP sent no ID"
+                result = replace(result, verdict=Verdict.INCONCLUSIVE, detail=detail)
+            results.append(result)
     if sequence.bypass and len(results) == 1:
         detail = f"the call {way} was not tried, because the rule itself was not shown to work"
         results.append(Result(replace(check, denied=way), Verdict.INCONCLUSIVE, detail))
@@ -366,11 +374,18 @@ def _http(url: str, token: str | None, *hooks: Any, session_header: str = "") ->
 
 
 async def _call(
-    url: str, token: str | None, check: Check, session_header: str = "", *, early: bool = False
+    url: str,
+    token: str | None,
+    check: Check,
+    session_header: str = "",
+    *,
+    early: bool = False,
+    sessions: list[str] | None = None,
 ) -> tuple[Reply, str]:
     """What the server did with one tool call, after its steps. The note never holds response text.
 
-    Early: make the call while the last step is still waiting for its reply.
+    Early: make the call while the last step is still waiting for its reply. Sessions receives any
+    session ID that the server gives out.
     """
     connecting = 0  # HTTP status of the newest reply before any tool call
     called: dict[str, int] = {}  # HTTP status of the newest reply to a call of each tool
@@ -379,6 +394,8 @@ async def _call(
 
     async def record(response: httpx2.Response) -> None:
         nonlocal connecting
+        if sessions is not None and (session := response.headers.get("mcp-session-id")):
+            sessions.append(session)
         if response.request.method != "POST":  # the optional GET stream is often a 405
             return
         request = json.loads(response.request.content)
@@ -445,7 +462,10 @@ async def _overtake(one: Any, client: Client, check: Check) -> tuple[Reply, str]
         reply, note = await one(client, check)
         in_time = not step.done()
         if in_time and reply in (Reply.EXPOSED, Reply.LEAKED):
-            return reply, note  # whatever becomes of the step
+            await asyncio.wait([step], timeout=SETTLE_S)
+            if step.done() and not _step_problem(last, *step.result()):
+                return Reply.ERROR, f" to come clearly first: {ascii(last.tool)} answered with it"
+            return reply, note  # the step was pending, or never worked at all
         if problem := _step_problem(last, *await step):
             return Reply.ERROR, problem
         if not in_time:

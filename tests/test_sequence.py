@@ -12,6 +12,7 @@ from mcp.server import MCPServer
 from mcp.server.mcpserver import Context
 from mcp.server.mcpserver.exceptions import ToolError
 from notes_server import run_app
+from test_hostile import serve as hostile_serve
 
 from mcp_authz_tester import checks
 from mcp_authz_tester.checks import Verdict
@@ -57,7 +58,7 @@ def refuse(text=NO):
 
 
 async def slowly(result):
-    await asyncio.sleep(checks.HEAD_START_S + 0.5)
+    await asyncio.sleep(checks.HEAD_START_S + checks.SETTLE_S + 0.5)
     return result() if callable(result) else result
 
 
@@ -68,7 +69,8 @@ def test_demo_policies(weak, expected):
     assert [r.verdict for r in got] == expected
 
 
-def test_the_weak_policies_pass_dogwoods_own_validation():
+def test_the_weak_policy_passes_dogwoods_own_validation():
+    """So the README may say that validation does not find the mistake."""
     schema = order_server.Policy(weak=True).schema
     assert order_server.WEAK_RULES != order_server.RULES
     assert dogwood.validate(order_server.WEAK_RULES, schema)["passed_without_warnings"]
@@ -90,13 +92,13 @@ def test_the_weak_policies_pass_dogwoods_own_validation():
         ),
         (  # refused in the right order, for another reason
             lambda tool, before: (
-                refuse("broken") if tool == "act" and "act" in before else works(tool)
+                refuse("broken") if tool == "act" and "prepare" in before else works(tool)
             ),
             {"only_after": F, "blocked_after": I},
         ),
         (  # refused with the data in the error
             lambda tool, before: (
-                refuse(f"{NO}: Acted") if tool == "act" and "act" in before else works(tool)
+                refuse(f"{NO}: Acted") if tool == "act" and "prepare" in before else works(tool)
             ),
             {"only_after": F, "blocked_after": F},
         ),
@@ -120,7 +122,10 @@ def test_enforced_rule_passes(rule):
 
     [result], calls = run(answer, Sequence(rule, ACT))
     assert result.verdict is P
-    assert [tool for tool, _ in calls] == ["act", "prepare", "act"]
+    assert [tool for tool, _ in calls] == (["act"] if rule == "only_after" else ["act", "act"]) + [
+        "prepare",
+        "act",
+    ]
 
 
 def test_tool_is_not_called_again_when_it_does_not_work_at_all():
@@ -179,9 +184,58 @@ def test_every_connection_gets_its_own_session_and_steps_share_it():
     _, calls = run(
         answer, Sequence("blocked_after", ACT, bypass=True), header="x-session", tools=policy
     )
-    assert [tool for tool, _ in calls] == ["act", "prepare", "act", "act", "act"]
+    assert [tool for tool, _ in calls] == ["act", "act", "prepare", "act", "act", "act"]
     ids = [str(uuid.UUID(session)) for _, session in calls]
-    assert ids[1] == ids[2] and len(set(ids)) == 4
+    assert ids[2] == ids[3] and len(set(ids)) == 5
+
+
+def test_tool_that_works_only_once_does_not_pass_as_blocked():
+    def answer(tool, before):
+        return refuse() if tool == "act" and "act" in before else works(tool)
+
+    results, _ = run(answer, Sequence("blocked_after", ACT, bypass=True))
+    assert {r.verdict for r in results} == {I}
+
+
+def test_new_session_needs_something_that_names_a_session():
+    def answer(tool, before):
+        return refuse() if tool == "act" and "prepare" in before else works(tool)
+
+    rule = Sequence("blocked_after", ACT, bypass=True)
+    assert [r.verdict for r in run(answer, rule)[0]] == [P, I]
+    assert [r.verdict for r in run(answer, rule, header="x-session")[0]] == [P, P]
+
+
+def test_mcp_session_id_is_noticed():
+    seen = []
+    with hostile_serve(lambda *_: None) as url:
+        asyncio.run(checks._call(url, "t", ACT, sessions=seen))
+    assert set(seen) == {"s1"}
+
+
+def race(steps, call):
+    """What the tester concludes when the step and the call take this long to answer."""
+
+    async def one(_client, check):
+        await asyncio.sleep(steps if check is STEP else call[0])
+        return (checks.Reply.EXPOSED, "") if check is STEP else (call[1], "")
+
+    return asyncio.run(checks._overtake(one, None, ACT))[0]
+
+
+@pytest.mark.parametrize("reply", [checks.Reply.EXPOSED, checks.Reply.DENIED])
+def test_only_a_call_that_answers_clearly_first_counts(monkeypatch, reply):
+    monkeypatch.setattr(checks, "HEAD_START_S", 0.1)
+    monkeypatch.setattr(checks, "SETTLE_S", 0.2)
+    assert race(0.9, (0.1, reply)) is reply
+    assert race(0.3, (0.6, reply)) is checks.Reply.ERROR  # the step was done by then
+
+
+def test_calls_that_ran_one_after_another_do_not_fail(monkeypatch):
+    """A server that queues calls ran the step first, but its two replies can swap places."""
+    monkeypatch.setattr(checks, "HEAD_START_S", 0.1)
+    monkeypatch.setattr(checks, "SETTLE_S", 0.3)
+    assert race(0.35, (0.2, checks.Reply.EXPOSED)) is checks.Reply.ERROR
 
 
 def test_ids_tell_steps_apart_and_do_not_depend_on_order():
@@ -210,6 +264,16 @@ marker = "Acted"
 refusal = "not now"
 bypass = true
 """
+
+
+SHARED_USER_CHECK = """
+[[check]]
+kind = "token"
+tool = "act"
+allowed = "a"
+marker = "Acted"
+[[sequence]]"""
+SECOND_RULE = "\n[[sequence]]\n" + CONFIG.partition("[[sequence]]")[2]
 
 
 def loaded(tmp_path, monkeypatch, text):
@@ -243,6 +307,9 @@ def test_config_is_read(tmp_path, monkeypatch):
         ('"x-session"', '"Authorization"', "session_header"),
         ('"x-session"', '"Mcp-Session-Id"', "session_header"),
         ('"x-session"', '"x: y"', "session_header"),
+        ('"x-session"', '"Transfer-Encoding"', "session_header"),
+        ("[[sequence]]", SHARED_USER_CHECK, "no check and no role"),
+        ("bypass = true", SECOND_RULE, "sequence 2: an earlier sequence"),
     ],
 )
 def test_bad_config_is_refused(tmp_path, monkeypatch, old, new, message):

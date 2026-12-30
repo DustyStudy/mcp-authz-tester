@@ -1,8 +1,8 @@
 """A small MCP server whose rules on call order are Dogwood policies, run by AWS's own engine.
 
-The strict policies keep one history per user and wait for the approval's answer. The weak ones
-have two mistakes that pass Dogwood's own validation. Local use only: AWS calls this engine a
-reference, not one for production.
+The strict server keeps one history per user, and its policy waits for the approval's answer. The
+weak one makes two mistakes: one in the policy, one in how it keeps the history. Local
+use only: AWS calls this engine a reference, not one for production.
 """
 
 from __future__ import annotations
