@@ -1,0 +1,36 @@
+# The server under test, and the aud value it expects in its tokens.
+url = "https://mcp.example.com/mcp"
+audience = "https://mcp.example.com/mcp"
+
+# Token name = environment variable that holds it. Never put a token in this file.
+[tokens]
+alice = "ALICE_TOKEN"                  # a normal user
+alice_other = "ALICE_OTHER_TOKEN"      # same issuer, issued for a different service
+bob = "BOB_TOKEN"                      # a second user, with the write scope
+
+# A token issued for another service must be rejected.
+[[check]]
+kind = "audience"
+tool = "read_note"
+args = { note_id = "n1" }
+allowed = "alice"
+denied = "alice_other"
+marker = "Q3 budget"                   # text only a successful call returns
+
+# A user without the write scope must not be able to call the write tool.
+[[check]]
+kind = "scope"
+tool = "add_note"
+args = { text = "hello" }
+allowed = "bob"
+denied = "alice"
+marker = "Note added"
+
+# One user must not be able to read another user's data.
+[[check]]
+kind = "cross_user"
+tool = "read_note"
+args = { note_id = "n1" }
+allowed = "alice"
+denied = "bob"
+marker = "Q3 budget"

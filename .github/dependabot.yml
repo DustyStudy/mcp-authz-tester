@@ -10,3 +10,12 @@ updates:
         patterns: ["*"]
     cooldown:
       default-days: 7
+  - package-ecosystem: "pip"
+    directory: "/"
+    schedule:
+      interval: "weekly"
+    groups:
+      python:
+        patterns: ["*"]
+    cooldown:
+      default-days: 7

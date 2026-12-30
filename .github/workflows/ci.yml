@@ -3,7 +3,6 @@ name: CI
 # Thin caller for the shared security workflows in DustyStudy/DustyStudy.
 # Pinned by commit SHA; dependabot (github-actions) keeps the pin current.
 # Job ids `scan` and `sast` are the names scripts/repo-baseline.sh expects.
-# Terraform repos: add a job calling terraform-ci.yml (see BASELINE.md).
 # Job `check` (status "Check") runs scripts/check.sh with no `if:`, so it can be a required check.
 
 on:
@@ -45,10 +44,13 @@ jobs:
       - name: Harden runner
         uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
         with:
-          egress-policy: audit
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            github.com:443
 
       - name: Checkout repository
-        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
 
@@ -56,8 +58,48 @@ jobs:
       - name: shellcheck
         run: git ls-files -z '*.sh' | xargs -0 shellcheck
 
-      # Install this repo's tools here, from a hash-pinned file, e.g.
-      # pip install --quiet --require-hashes -r requirements-ci.txt
-
       - name: Run scripts/check.sh
         run: bash scripts/check.sh
+
+  test:
+    name: Test
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - name: Harden runner
+        uses: step-security/harden-runner@2729a7c62761011636927c1fdd6ae297c79cf96c # v2.24.1
+        with:
+          egress-policy: block
+          allowed-endpoints: >
+            api.github.com:443
+            files.pythonhosted.org:443
+            github.com:443
+            objects.githubusercontent.com:443
+            pypi.org:443
+            release-assets.githubusercontent.com:443
+
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        with:
+          python-version: "3.12"
+
+      # The second install is this repo itself: --no-deps, so nothing unpinned is downloaded.
+      - name: Install
+        run: |
+          pip install --quiet --require-hashes -r requirements-dev.txt
+          pip install --quiet --no-deps --no-build-isolation .
+
+      - name: Lint
+        run: ruff check . && ruff format --check .
+
+      - name: Test
+        run: pytest -q
+
+      - name: Run the README demo
+        run: python examples/demo.py
