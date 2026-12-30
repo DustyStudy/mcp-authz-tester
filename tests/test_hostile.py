@@ -440,3 +440,36 @@ def test_redirect_is_no_refusal_whatever_its_body_says(body, expected):
 
     ids = []
     assert verdict(answer, ids=ids) is expected
+
+
+@pytest.mark.parametrize(
+    ("deployed", "offered", "expected", "reason"),
+    [
+        ({"approve"}, ["approve"], Verdict.PASS, "every deployed tool (1)"),
+        ({"approve", "wipe"}, ["approve"], Verdict.FAIL, "does not list 1: 'wipe'"),
+        ({"approve", "wipe"}, None, Verdict.FAIL, "'wipe'"),  # even if the server is down
+        ({"approve", "old"}, ["approve"], Verdict.PASS, "offered to no role: 'old'"),
+        # The policy lets a role call "approve", which this server hides or does not have.
+        ({"approve", "old"}, ["old"], Verdict.INCONCLUSIVE, "these tools: 'approve'"),
+        ({"approve"}, [], Verdict.INCONCLUSIVE, "these tools: 'approve'"),
+        ({"old"}, ["approve", "old"], Verdict.INCONCLUSIVE, "lacks some that the server"),
+        ({"approve"}, None, Verdict.INCONCLUSIVE, "no full list"),
+        (None, ["approve"], Verdict.INCONCLUSIVE, "none of the roles these tools: 'old'"),
+        ({"approve", "Bearer good-token"}, ["approve"], Verdict.FAIL, "holds a token"),
+    ],
+)
+def test_policy_is_compared_with_the_deployed_tools(deployed, offered, expected, reason):
+    policy = (LISTED, Tool("old", (), None)) if "old" in f"{deployed}{reason}" else (LISTED,)
+
+    def answer(method, _):
+        if method == "tools/list":
+            return (500, {}, b"") if offered is None else tool_list(*offered)
+        return None
+
+    names = None if deployed is None else frozenset(deployed)
+    with serve(answer) as url:
+        tokens = {"good": "good-token", "bad": "bad-token"}
+        config = Config(url, None, tokens, (), ("bad", "good"), policy, deployed=names)
+        [coverage] = asyncio.run(checks.run(config))
+    assert coverage.verdict is expected
+    assert reason in coverage.detail and "good-token" not in coverage.detail

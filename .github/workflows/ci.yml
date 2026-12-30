@@ -171,12 +171,24 @@ jobs:
             sed -i -E "s/^(ALICE|ALICE_BILLING|BOB)=/${name^^}_\1=/" "$GITHUB_ENV"
           done
           sed -n -E 's/^[A-Z_]+=(eyJ.*)$/::add-mask::\1/p' "$GITHUB_ENV"
+          printf 'add_note\nread_note\n' > deployed.txt
+          printf 'add_note\nread_note\nhidden_tool\n' > hidden.txt
 
       - name: Correct server
         uses: ./
         with:
           config: correct.toml
           deployment: ${{ github.sha }}
+          deployed-tools: deployed.txt
+          upload-sarif: "false"
+
+      - name: Deployed tool that the policy lacks
+        id: hidden
+        continue-on-error: true
+        uses: ./
+        with:
+          config: correct.toml
+          deployed-tools: hidden.txt
           upload-sarif: "false"
 
       - name: Flawed server
@@ -205,14 +217,28 @@ jobs:
           expected-url: ""
           upload-sarif: "false"
 
+      # The same for the tool list: the comparison must not be skipped without a word.
+      - name: Empty path of the deployed tools
+        id: unlisted
+        continue-on-error: true
+        uses: ./
+        with:
+          config: correct.toml
+          deployed-tools: ""
+          upload-sarif: "false"
+
       - name: The action failed when it should
         env:
+          HIDDEN: ${{ steps.hidden.outcome }} ${{ steps.hidden.outputs.exit-code }}
+          UNLISTED: ${{ steps.unlisted.outcome }} ${{ steps.unlisted.outputs.exit-code }}
           FLAWED: ${{ steps.flawed.outcome }} ${{ steps.flawed.outputs.exit-code }}
           UNLOCKED: ${{ steps.unlocked.outcome }} ${{ steps.unlocked.outputs.exit-code }}
           UNUSABLE: ${{ steps.unusable.outcome }} ${{ steps.unusable.outputs.exit-code }}
           SARIF: ${{ steps.flawed.outputs.sarif-file }}
         run: |
           [ "$FLAWED" = "failure 1" ]
+          [ "$HIDDEN" = "failure 1" ]
+          [ "$UNLISTED" = "failure 2" ]
           [ "$UNUSABLE" = "failure 2" ]
           [ "$UNLOCKED" = "failure 2" ]
           # The unusable run removes the SARIF of the run before it, so nothing stale is uploaded.

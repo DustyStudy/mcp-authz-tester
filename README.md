@@ -94,7 +94,7 @@ PASS          access      add_note: 'bob' is allowed, and the call returned the 
 | `scope` | Can a user call a tool that needs a scope they don't have? | ASI02:2026, ASI03:2026 |
 | `cross_user` | Can one user read another user's data by asking for it? | ASI03:2026, LLM02:2026 |
 | `access` | Can each role call only the tools your [access policy](#access-policy) gives it? | ASI02:2026, ASI03:2026 |
-| `coverage` | Does the server offer a tool that your policy doesn't list? | ASI02:2026 |
+| `coverage` | Does the server offer, or did you [deploy](#deployed-tools), a tool that your policy doesn't list? | ASI02:2026 |
 | `sequence` | Can a user make calls in an order your [call order rules](#call-order) forbid? | ASI02:2026 |
 
 Each `audience`, `scope` and `cross_user` check makes the same tool call twice: first with a token that should be refused, then with one that should work. The second call proves the refusal was about access and not a typo or an outage. Going second also means a one-time action, such as an approval, is still available when the denied token tries it.
@@ -157,6 +157,21 @@ untested = "destructive"        # listed, but never called
 `coverage` fails when the server offers any role a tool that has no `[[tool]]` entry, so a new tool can't ship until someone decides who may call it. Tools marked `untested` are named in the output, because nothing proves who can call them.
 
 `--summary FILE` writes a Markdown report that shows each tool and role, with the ones that weren't tested. See [Evidence](#evidence).
+
+### Deployed tools
+
+A server can hide a tool from every role and still run it when called. `coverage` can't see such a tool, unless you say what you deployed. Export the names from your build or your infrastructure code, one on each line, and compare them:
+
+```bash
+jq -r '.tools[].name' tools.json > deployed-tools.txt   # if you have them as JSON
+mcp-authz-tester authz.toml --deployed-tools deployed-tools.txt
+```
+
+- `FAIL`: a deployed tool has no `[[tool]]` entry.
+- `INCONCLUSIVE`: the server offers a tool that the list lacks, so the list is out of date. Or the policy lets a role call a tool that the server offers to none.
+- `PASS`: the policy covers both. A deployed tool may be hidden from every role only if its entry has `allow = []`. The output names such tools, up to 20.
+
+Don't take the list from `tools/list`, which hides the same tools. This check compares names. It doesn't call a tool with `allow = []`, so it can't show that a hidden one is out of reach. The option takes one file, so join several lists first.
 
 ## Denied writes
 
@@ -245,7 +260,7 @@ FAIL          sequence    delete_customer: the call before 'approve_deletion' an
 
 | Verdict | Meaning |
 | --- | --- |
-| `PASS` | The allowed call worked and the denied one was refused. For `coverage`, the policy lists every tool the server offers its roles. |
+| `PASS` | The allowed call worked and the denied one was refused. For `coverage`, the policy lists every tool the server offers its roles, and every [deployed](#deployed-tools) one if you gave a list. |
 | `FAIL` | The denied call got through or [took effect](#denied-writes), or the policy misses a tool. |
 | `INCONCLUSIVE` | The check proved nothing: the allowed call didn't work or its [effect](#denied-writes) wasn't seen, a JWT had expired, the server turned the denied token away before the tool was called, the server returned an error, or the tokens don't fit the check. |
 
@@ -263,7 +278,7 @@ The exit code is 0 when every check passes, 1 when any fails, and 2 when any is 
 
 `--json FILE` writes a report to keep with each release. It answers what was tested, against which deployment, and what earned each `PASS`:
 
-- the server, the `--deployment` ID you give, and the SHA-256 of the config file
+- the server, the `--deployment` ID you give, and the SHA-256 of the config file and of the list of deployed tools
 - a verdict, a reason and a stable ID for every check
 - for each tool in the policy, whether each role may call it, and the verdict, or `NOT_TESTED`
 - how many permissions got a `PASS` or `FAIL`; an inconclusive one doesn't count as tested
@@ -297,6 +312,7 @@ steps:
 - An alert closes when its check passes again. An `INCONCLUSIVE` result, such as an outage, keeps it open.
 - The upload step may warn about an "inconsistent fingerprint value". It is harmless: the tester sets its own fingerprints, so that each alert keeps following the same check.
 - The job summary shows each tool and role. The `report-file` output is the path of the [evidence report](#evidence), to upload as an artifact. Give that step `if: always()`, so that failures are kept too.
+- `deployed-tools`, in releases after v0.3.0, takes the path of a [list of deployed tools](#deployed-tools). An empty value is an error, so an unset variable can't skip the comparison.
 - `expected-url` stops the run before any token is sent, unless the config names exactly that URL. Keep `MCP_URL` and the tokens in a [GitHub environment](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments) that only your protected branch can use.
 - Without `expected-url`, the config alone decides which variables are sent to which server, so anyone who can edit it can take the tokens. With it, someone who can edit the workflow file still can. Run the Action on pushes to a protected branch or on deployments, not on pull requests, and never with `pull_request_target` on a pull request's code.
 
@@ -329,7 +345,7 @@ The lab uses throwaway passwords and listens on loopback only.
 
 ## Limits
 
-- It tests the calls you list. `coverage` sees only the tools the server lists for your roles, so a tool that is hidden from all of them but still callable goes unnoticed.
+- It tests the calls you list. `coverage` sees only the tools the server lists for your roles, so a tool that is hidden from all of them but still callable goes unnoticed, unless you give a list of [deployed tools](#deployed-tools). That list is only as complete as its source.
 - Without [`effect`](#denied-writes), a verdict rests on the server's reply, so a call that was refused after it took effect gets a `PASS`. With it, a `PASS` means that the change you described was not in the place you named at the end of the wait. Other side effects go unnoticed, and `audience`, `token` and `sequence` checks can't use it.
 - `sequence` tests only the order you write down. It can't tell why data would leave, and it doesn't try other tools that could do the same. On a live AgentCore gateway it was run with three rules and one Lambda target (30 December 2026, [lab/agentcore](lab/agentcore/README.md)).
 - It supports MCP over Streamable HTTP, not stdio.

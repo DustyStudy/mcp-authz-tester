@@ -9,7 +9,7 @@ import os
 import re
 import tomllib
 from collections.abc import Collection
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -105,6 +105,8 @@ class Config:
     sha256: str = ""  # of the config file
     sequences: tuple[Sequence, ...] = ()
     session_header: str = ""  # gets a new random ID on every connection
+    deployed: frozenset[str] | None = None  # every tool the build or gateway says it deployed
+    deployed_sha256: str = ""  # of the file that lists them
 
 
 def load(path: Path) -> Config:
@@ -165,6 +167,25 @@ def load(path: Path) -> Config:
         raise ConfigError("session_header must be the name of a header that MCP does not use")
     digest = hashlib.sha256(content).hexdigest()
     return Config(url, audience, tokens, checks, roles, tools, digest, sequences, header)
+
+
+def add_deployed(config: Config, path: Path) -> Config:
+    """The config, with the names of the deployed tools from a file: one on each line."""
+    if not config.tools:
+        raise ConfigError("a list of deployed tools needs an access policy to compare it with")
+    try:
+        content = path.read_bytes()
+        lines = content.decode("utf-8-sig").split("\n")  # PowerShell may write a BOM
+    except (OSError, ValueError) as e:
+        raise ConfigError(f"cannot read the deployed tools: {e}") from None
+    names = frozenset(name for line in lines if (name := line.strip(" \t\r")))
+    if not names:
+        raise ConfigError("the list of deployed tools is empty")
+    if not all(name.isprintable() for name in names):
+        raise ConfigError("the names of deployed tools must not hold control characters")
+    if any(name[0] in "[]{}\"'" for name in names):
+        raise ConfigError("the deployed tools must be plain names, one on each line, not JSON")
+    return replace(config, deployed=names, deployed_sha256=hashlib.sha256(content).hexdigest())
 
 
 def _tables(doc: dict[str, Any], key: str) -> list[Any]:

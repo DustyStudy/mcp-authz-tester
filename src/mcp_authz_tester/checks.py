@@ -334,7 +334,7 @@ async def _judge_tool(config: Config, tool: Tool) -> list[Result]:
 
 
 async def _judge_coverage(config: Config) -> Result:
-    """Does the policy name every tool the roles can see?"""
+    """Does the policy name every tool the roles can see, and every deployed one?"""
     check = Check("coverage", "tools/list", "", "", "", line=config.tools[0].line)
     offered: set[str] = set()
     failed = []
@@ -344,19 +344,29 @@ async def _judge_coverage(config: Config) -> Result:
         if not complete:
             failed.append(role)
     listed = {tool.name for tool in config.tools}
-    if extra := sorted(offered - listed):
+    deployed = config.deployed or frozenset()
+    if extra := sorted((offered | deployed) - listed):
         names = _show(extra, config)
         return Result(check, Verdict.FAIL, f"the policy does not list {len(extra)}: {names}")
     if failed:
         return Result(check, Verdict.INCONCLUSIVE, f"no full list of tools for {_show(failed)}")
-    if missing := sorted(listed - offered):
+    if config.deployed and (unknown := sorted(offered - deployed)):
+        detail = f"the list of deployed tools lacks some that the server offers: {_show(unknown)}"
+        return Result(check, Verdict.INCONCLUSIVE, detail)
+    # A deployed tool may be hidden from every role only if the policy lets no role call it.
+    closed = {tool.name for tool in config.tools if not tool.allow}
+    if missing := sorted(listed - offered - (deployed & closed)):
         detail = f"the server offers none of the roles these tools: {_show(missing)}"
         return Result(check, Verdict.INCONCLUSIVE, detail)
     refusals = sum(len(config.roles) - len(t.allow) for t in config.tools if t.marker is not None)
     detail = f"the policy lists every tool offered to its roles ({len(offered)})"
+    if config.deployed:
+        detail += f" and every deployed tool ({len(deployed)})"
     detail += f", with {refusals} refusal{'' if refusals == 1 else 's'} to test"
     if untested := [tool.name for tool in config.tools if tool.marker is None]:
         detail += f". Listed as untested: {_show(untested)}"
+    if hidden := sorted(deployed - offered):
+        detail += f". Deployed, but offered to no role: {_show(hidden)}"
     return Result(check, Verdict.PASS, detail)
 
 
