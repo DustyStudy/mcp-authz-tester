@@ -28,9 +28,11 @@ _TOP = {
     "sequence",
 }
 _CHECK = {"kind", "tool", "args", "allowed", "denied", "marker"}
-_REFUSAL_KINDS = ("scope", "cross_user")  # an audience or token check is refused by HTTP status
+# An audience or token check is refused by HTTP status.
+_REFUSAL_KINDS = ("scope", "cross_user")
 _TOKEN_CHECK = {"kind", "tool", "args", "allowed", "expired", "marker"}
-_TOOL = {"name", "allow", "args", "marker", "refusal"}
+_EFFECT = {"token", "tool", "args", "marker", "wait"}
+_TOOL = {"name", "allow", "args", "marker", "refusal", "effect"}
 _UNTESTED_TOOL = {"name", "allow", "untested"}
 _SEQUENCE = {"rule", "token", "steps", "tool", "args", "marker", "refusal", "bypass"}
 _STEP = {"tool", "args", "marker"}
@@ -47,6 +49,14 @@ class ConfigError(ValueError):
 
 
 @dataclass(frozen=True)
+class Effect:
+    """How to see whether a call changed something, whatever its reply says."""
+
+    read: Check  # its marker is text the tool returns only after the change; allowed is the reader
+    wait: float = 2.0  # seconds from the call's reply until the change must show
+
+
+@dataclass(frozen=True)
 class Check:
     kind: str
     tool: str
@@ -57,6 +67,7 @@ class Check:
     line: int = 1  # where its [[check]] is in the config file
     refusal: str = ""  # text only an authorization error returns, if the config gives it
     steps: tuple[Check, ...] = ()  # calls that must work first, on the same connection
+    effect: Effect | None = None
 
 
 @dataclass(frozen=True)
@@ -70,6 +81,7 @@ class Tool:
     line: int = 1
     refusal: str = ""
     untested: str = ""  # why it is not called
+    effect: Effect | None = None
 
 
 @dataclass(frozen=True)
@@ -131,7 +143,7 @@ def load(path: Path) -> Config:
     if bool(roles) != bool(policy):
         raise ConfigError("an access policy needs both roles and [[tool]] entries")
     tools = tuple(
-        _tool(entry, f"tool {i}", roles, line)
+        _tool(entry, f"tool {i}", roles, tokens, line)
         for i, (entry, line) in enumerate(_with_lines(source, "tool", policy), 1)
     )
     if len({tool.name for tool in tools}) != len(tools):
@@ -176,7 +188,7 @@ def _check(entry: Any, where: str, tokens: dict[str, str], line: int) -> Check:
     if kind not in KINDS:
         raise ConfigError(f"{where}: kind must be one of {', '.join(KINDS)}")
     known = _TOKEN_CHECK if kind == "token" else _CHECK
-    _only(entry, known | ({"refusal"} if kind in _REFUSAL_KINDS else set()), where)
+    _only(entry, known | ({"refusal", "effect"} if kind in _REFUSAL_KINDS else set()), where)
     tool, allowed = _text(entry, "tool", where), _text(entry, "allowed", where)
     if kind != "token":
         denied = _text(entry, "denied", where)
@@ -188,10 +200,13 @@ def _check(entry: Any, where: str, tokens: dict[str, str], line: int) -> Check:
     if denied and tokens[allowed] == tokens[denied]:
         raise ConfigError(f"{where}: both names stand for the same token")
     args, marker, refusal = _call(entry, tool, where)
-    return Check(kind, tool, allowed, denied, marker, args, line, refusal)
+    effect = _effect(entry, tool, where, tokens)
+    return Check(kind, tool, allowed, denied, marker, args, line, refusal, effect=effect)
 
 
-def _tool(entry: Any, where: str, roles: tuple[str, ...], line: int) -> Tool:
+def _tool(
+    entry: Any, where: str, roles: tuple[str, ...], tokens: dict[str, str], line: int
+) -> Tool:
     if not isinstance(entry, dict):
         raise ConfigError(f"{where} must be a table")
     _only(entry, _UNTESTED_TOOL if "untested" in entry else _TOOL, where)
@@ -204,7 +219,29 @@ def _tool(entry: Any, where: str, roles: tuple[str, ...], line: int) -> Tool:
             "reason in untested, without args and marker"
         )
     args, marker, refusal = _call(entry, name, where)
-    return Tool(name, allow, marker, args, line, refusal)
+    effect = _effect(entry, name, where, tokens)
+    if effect and len(allow) == len(roles):
+        raise ConfigError(f"{where}: effect needs a role that must be refused")
+    return Tool(name, allow, marker, args, line, refusal, effect=effect)
+
+
+def _effect(entry: dict[str, Any], tool: str, where: str, tokens: dict[str, str]) -> Effect | None:
+    if "effect" not in entry:
+        return None
+    effect, where = entry["effect"], f"{where}, effect"
+    if not isinstance(effect, dict):
+        raise ConfigError(f"{where} must be a table")
+    _only(effect, _EFFECT, where)
+    token, read = _text(effect, "token", where), _text(effect, "tool", where)
+    if token not in tokens:  # not echoed: someone may have pasted the token itself here
+        raise ConfigError(f"{where}: token must be a name from [tokens]")
+    if read == tool:
+        raise ConfigError(f"{where}: tool must be another tool, one that only reads")
+    wait = effect.get("wait", 2.0)
+    if type(wait) not in (int, float) or not 0 <= wait <= 60:
+        raise ConfigError(f"{where}: wait must be a number of seconds from 0 to 60")
+    args, marker, _ = _call(effect, read, where)
+    return Effect(Check("effect", read, token, "", marker, args), float(wait))
 
 
 def _sequence(entry: Any, where: str, tokens: dict[str, str], line: int) -> Sequence:

@@ -30,6 +30,7 @@ INVALID_PARAMS = -32602
 CLOCK_SKEW_S = 300  # servers often accept a token for a few minutes after it expires
 NAMES_SHOWN = 20
 HEAD_START_S = 0.5  # for a step to reach the server before the call that must not overtake it
+UNIQUE = "{unique}"  # in a check with an effect: replaced by a new ID for each call
 SETTLE_S = 0.5  # replies closer together than this do not show which call the server ran first
 
 
@@ -103,10 +104,12 @@ async def _judge(config: Config, check: Check) -> tuple[Verdict, str]:
 
     # The denied call goes first: a one-time action such as an approval would be used up by the
     # allowed call, and the denied one would then fail for the wrong reason.
-    reply, note = await _call(config.url, denied, check, config.session_header)
+    reply, note, effect = await _try(config, denied, check, denied=True)
     outcome = f"the call with the denied token {check.denied!r} {reply}{note}"
     outcome += _reason(check, reply)
     verdict = _verdict(check.kind, reply, strict=bool(check.refusal))
+    verdict, seen = _with_effect(verdict, effect)
+    outcome += seen
     if verdict is not Verdict.PASS:
         return verdict, outcome
     if _not_live(denied):
@@ -115,13 +118,73 @@ async def _judge(config: Config, check: Check) -> tuple[Verdict, str]:
         return Verdict.INCONCLUSIVE, (
             f"{outcome}, but maybe for its scopes: it needs every scope the allowed token has"
         )
-    control, note = await _call(config.url, allowed, check, config.session_header)
+    control, note, effect = await _try(config, allowed, check)
+    worked = f"the call with the allowed token {check.allowed!r} {control}{note}"
     if control is not Reply.EXPOSED or note:
-        return (
-            Verdict.INCONCLUSIVE,
-            f"the call with the allowed token {check.allowed!r} {control}{note}",
-        )
+        return Verdict.INCONCLUSIVE, worked
+    if effect and effect.shown is not True:
+        return Verdict.INCONCLUSIVE, f"{worked}, but {effect.detail}"
     return verdict, outcome
+
+
+@dataclass(frozen=True)
+class Seen:
+    """What reading the data back showed about one call."""
+
+    shown: bool | None  # None: it proves nothing
+    detail: str
+
+
+async def _try(
+    config: Config, token: str, check: Check, *, denied: bool = False
+) -> tuple[Reply, str, Seen | None]:
+    """Make the call. If the check has an effect, read before and after it whether it happened."""
+    if check.effect is None:
+        return *await _call(config.url, token, check, config.session_header), None
+    unique = uuid.uuid4().hex
+    read = check.effect.read
+    read = replace(read, args=_fill(read.args, unique), marker=_fill(read.marker, unique))
+    call = replace(check, args=_fill(check.args, unique))
+    # The caller reads too: the change may be in the caller's own data, which the reader can't
+    # see. The allowed call must be seen by the reader, or the reader's silence proves nothing.
+    readers = [config.tokens[read.allowed], *([token] if denied else [])]
+
+    async def look() -> list[tuple[Reply, str]]:
+        return [await _call(config.url, r, read, config.session_header) for r in readers]
+
+    before = await look()
+    reply, note = await _call(config.url, token, call, config.session_header)
+    await asyncio.sleep(check.effect.wait)
+    after = await look()
+    tool = ascii(read.tool)
+    if any(b[0] is Reply.EXPOSED for b in before):
+        seen = Seen(None, f"{tool} already showed the effect before the call")
+    elif any(a[0] is Reply.EXPOSED for a in after):
+        seen = Seen(True, f"{tool} then showed its effect")
+    elif problem := next((r for r in (before[0], after[0]) if r[0] is not Reply.EMPTY), None):
+        seen = Seen(None, f"its effect is unknown: {tool} {problem[0]}{problem[1]}")
+    else:
+        seen = Seen(False, f"{tool} showed no effect after {check.effect.wait:g} s")
+    return reply, note, seen
+
+
+def _with_effect(verdict: Verdict, effect: Seen | None) -> tuple[Verdict, str]:
+    """The verdict on a denied call, whose reply may not tell what the server did."""
+    if effect is None:
+        return verdict, ""
+    if effect.shown:
+        return Verdict.FAIL, f", {'and' if verdict is Verdict.FAIL else 'but'} {effect.detail}"
+    if effect.shown is None and verdict is Verdict.PASS:
+        return Verdict.INCONCLUSIVE, f", but {effect.detail}"
+    return verdict, f", and {effect.detail}"
+
+
+def _fill(value: Any, unique: str) -> Any:
+    if isinstance(value, str):
+        return value.replace(UNIQUE, unique)
+    if isinstance(value, dict):
+        return {key: _fill(item, unique) for key, item in value.items()}
+    return [_fill(item, unique) for item in value] if isinstance(value, list) else value
 
 
 async def _judge_tokens(config: Config, check: Check) -> list[Result]:
@@ -224,7 +287,7 @@ async def _judge_tool(config: Config, tool: Tool) -> list[Result]:
     """Call the tool once as every role, the roles that must be refused first."""
     if tool.marker is None:
         return []
-    results, worked = [], False
+    results, worked, problem = [], False, "no allowed call worked"
     refused = [role for role in config.roles if role not in tool.allow]
     for role in (*refused, *tool.allow):
         check = Check(
@@ -236,16 +299,24 @@ async def _judge_tool(config: Config, tool: Tool) -> list[Result]:
             tool.args,
             tool.line,
             tool.refusal,
+            effect=tool.effect,
         )
-        reply, note = await _call(config.url, config.tokens[role], check, config.session_header)
-        if role in tool.allow:
+        denied = role not in tool.allow
+        reply, note, effect = await _try(config, config.tokens[role], check, denied=denied)
+        if not denied:
             works = reply is Reply.EXPOSED and not note
-            worked |= works
+            if works and effect and not effect.shown:
+                problem = "the effect of an allowed call was never seen"
+            else:
+                worked |= works
             verdict = Verdict.PASS if works else Verdict.INCONCLUSIVE
             detail = f"{role!r} is allowed, and the call {reply}{note}"
+            detail += f"; {effect.detail}" if effect else ""
         else:
             verdict = _verdict("access", reply, strict=bool(tool.refusal))
             detail = f"{role!r} is not allowed, and the call {reply}{note}{_reason(check, reply)}"
+            verdict, seen = _with_effect(verdict, effect)
+            detail += seen
             if verdict is Verdict.PASS and _not_live(config.tokens[role]):
                 verdict = Verdict.INCONCLUSIVE
                 detail += ", but its token has expired or is not valid yet"
@@ -253,7 +324,7 @@ async def _judge_tool(config: Config, tool: Tool) -> list[Result]:
     if worked:
         return results
     return [
-        replace(r, verdict=Verdict.INCONCLUSIVE, detail=f"{r.detail}, but no allowed call worked")
+        replace(r, verdict=Verdict.INCONCLUSIVE, detail=f"{r.detail}, but {problem}")
         if r.verdict is Verdict.PASS
         else r
         for r in results

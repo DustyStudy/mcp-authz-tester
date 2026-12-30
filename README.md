@@ -8,7 +8,7 @@
 
 Signing users in is only half of MCP security. The server must also reject tokens issued for other services, enforce scopes on each tool, and keep one user out of another's data. This command-line tool makes those calls against your running server with your own test tokens and tells you which ones got through. It is for teams that run an MCP server behind OAuth.
 
-[Quick start](#quick-start) · [Test your server](#test-your-server) · [Access policy](#access-policy) · [Call order](#call-order) · [Results](#results) · [Evidence](#evidence) · [GitHub Action](#github-action) · [Tested with](#tested-with) · [Limits](#limits)
+[Quick start](#quick-start) · [Test your server](#test-your-server) · [Access policy](#access-policy) · [Denied writes](#denied-writes) · [Call order](#call-order) · [Results](#results) · [Evidence](#evidence) · [GitHub Action](#github-action) · [Tested with](#tested-with) · [Limits](#limits)
 
 **What's new:** v0.2.0 tests [rules about call order](#call-order), such as "no deletion before approval", and tries to get around them. See the [changelog](CHANGELOG.md).
 
@@ -154,6 +154,35 @@ untested = "destructive"        # listed, but never called
 
 `--summary FILE` writes a Markdown report that shows each tool and role, with the ones that weren't tested. See [Evidence](#evidence).
 
+## Denied writes
+
+A server can answer "denied" after it has already done the work. Add `effect` to a `[[tool]]` entry, or to a `scope` or `cross_user` check, and the tester reads the data back:
+
+```toml
+[[tool]]
+name = "add_note"
+allow = ["bob"]
+args = { text = "hello {unique}" }     # {unique} becomes a new ID for every call
+marker = "Note added"
+refusal = "needs the notes:write scope"
+
+[tool.effect]                          # [check.effect] for a [[check]]
+token = "auditor"                      # a test user who sees what every user writes
+tool = "list_notes"                    # a tool that only reads
+args = {}
+marker = "hello {unique}"              # text it returns only if the call took effect
+wait = 5                               # seconds to wait before looking, 0 to 60, default 2
+```
+
+The tester looks before the denied call, makes it, waits and looks again. If the change is there, the check is a `FAIL`, whatever the server answered. Then the allowed call must make a change that `auditor` can see after the same wait. Otherwise the result is `INCONCLUSIVE`, because not seeing a change would prove nothing.
+
+- **Pick a reader who sees every user's data.** If the denied user's change lands where the reader can't look, the check can pass wrongly. The tester also looks as the denied user, which finds changes in that user's own data if that user may call the read tool.
+- **Set `wait` longer than your slowest queue.** A change that shows up later is missed.
+- The read must succeed whether or not the change is there, so use a list or a search and not a lookup that fails. If the tool returns only one page, the newest entries must be on it.
+- Without `{unique}`, reset the test record before each run. If the change is already there before the call, the result is `INCONCLUSIVE`.
+- The marker must be text that a refusal doesn't produce. An audit log that records denied attempts with their arguments would give a wrong `FAIL`.
+- It finds changes that add text. To test a deletion, read something that records it, such as an audit log.
+
 ## Call order
 
 Some rules depend on what happened earlier: no email after customer data was read, no deletion before it was approved. A `[[sequence]]` entry tests that your server, or the policy engine in front of it, enforces such a rule.
@@ -213,7 +242,7 @@ FAIL          sequence    delete_customer: the call before 'approve_deletion' an
 | Verdict | Meaning |
 | --- | --- |
 | `PASS` | The allowed call worked and the denied one was refused. For `coverage`, the policy lists every tool the server offers its roles. |
-| `FAIL` | The denied call got through, or the policy misses a tool. |
+| `FAIL` | The denied call got through or [took effect](#denied-writes), or the policy misses a tool. |
 | `INCONCLUSIVE` | The check proved nothing: the allowed call didn't work, a JWT had expired, the server turned the denied token away before the tool was called, the server returned an error, or the tokens don't fit the check. |
 
 These replies count as a refusal:
@@ -295,6 +324,7 @@ The lab uses throwaway passwords and listens on loopback only.
 ## Limits
 
 - It tests the calls you list. `coverage` sees only the tools the server lists for your roles, so a tool that is hidden from all of them but still callable goes unnoticed.
+- Without [`effect`](#denied-writes), a verdict rests on the server's reply, so a call that was refused after it took effect gets a `PASS`. With it, a `PASS` means that the change you described did not show up in the place you named within the wait. Other side effects go unnoticed, and `audience`, `token` and `sequence` checks can't use it.
 - `sequence` tests only the order you write down. It can't tell why data would leave, and it doesn't try other tools that could do the same. On a live AgentCore gateway it was run with three rules and one Lambda target (30 December 2026, [lab/agentcore](lab/agentcore/README.md)).
 - It supports MCP over Streamable HTTP, not stdio.
 - It never follows a redirect, so that a token goes only to the URL in the config. If a check reports HTTP 307 or 308, use the final URL. Proxy variables such as `HTTPS_PROXY` apply to `https` URLs only.
