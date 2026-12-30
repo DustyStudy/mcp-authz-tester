@@ -363,6 +363,8 @@ def test_deployed_tools_are_read(write, tmp_path):
         (ONE_TOOL, b" \n\n", "empty"),
         (ONE_TOOL, b'{"tools": []}', "not JSON"),
         (ONE_TOOL, b'"read_note"\n', "not JSON"),
+        (ONE_TOOL, "read\u2028wipe".encode(), "control characters"),  # one name, not two
+        (ONE_TOOL, "\u00a0read".encode(), "control characters"),
         (ONE_TOOL, "read_note".encode("utf-16"), "cannot read"),
         (ONE_TOOL, None, "cannot read"),
         (GOOD, b"read_note", "needs an access policy"),

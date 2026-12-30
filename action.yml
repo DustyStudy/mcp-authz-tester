@@ -31,7 +31,8 @@ inputs:
   deployed-tools:
     description: >-
       File with the name of every tool you deployed, one on each line, relative to the repository
-      root. The access policy must list them all. An empty value is an error, not a skipped check.
+      root. The access policy must list them all. An empty value is an error, not a
+      skipped check. The default, "none", skips the comparison.
     default: none
   python-version:
     description: Python used to run the tester, 3.12 or newer.
@@ -91,7 +92,11 @@ runs:
         else
           options+=("--expect-url=$EXPECTED_URL")
         fi
-        if [ "$DEPLOYED_TOOLS" != none ]; then options+=("--deployed-tools=$DEPLOYED_TOOLS"); fi
+        if [ "$DEPLOYED_TOOLS" = none ]; then
+          echo "::notice::deployed-tools is not set, so a tool hidden from every role goes unnoticed"
+        else
+          options+=("--deployed-tools=$DEPLOYED_TOOLS")
+        fi
         code=0
         "$bin/python" -I -m mcp_authz_tester.cli "${options[@]}" -- "$CONFIG" || code=$?
         echo "code=$code" >> "$GITHUB_OUTPUT"

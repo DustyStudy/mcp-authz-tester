@@ -353,7 +353,9 @@ async def _judge_coverage(config: Config) -> Result:
     if config.deployed and (unknown := sorted(offered - deployed)):
         detail = f"the list of deployed tools lacks some that the server offers: {_show(unknown)}"
         return Result(check, Verdict.INCONCLUSIVE, detail)
-    if missing := sorted(listed - offered - deployed):
+    # A deployed tool may be hidden from every role only if the policy lets no role call it.
+    closed = {tool.name for tool in config.tools if not tool.allow}
+    if missing := sorted(listed - offered - (deployed & closed)):
         detail = f"the server offers none of the roles these tools: {_show(missing)}"
         return Result(check, Verdict.INCONCLUSIVE, detail)
     refusals = sum(len(config.roles) - len(t.allow) for t in config.tools if t.marker is not None)

@@ -168,10 +168,10 @@ mcp-authz-tester authz.toml --deployed-tools deployed-tools.txt
 ```
 
 - `FAIL`: a deployed tool has no `[[tool]]` entry.
-- `INCONCLUSIVE`: the server offers a tool that the list lacks, so the list is out of date.
-- `PASS`: the policy covers both. Tools that were deployed but offered to no role are named.
+- `INCONCLUSIVE`: the server offers a tool that the list lacks, so the list is out of date. Or the policy lets a role call a tool that the server offers to none.
+- `PASS`: the policy covers both. A deployed tool may be hidden from every role only if its entry has `allow = []`. The output names such tools, up to 20.
 
-Don't take the list from `tools/list`, which hides the same tools. This check compares names. It doesn't call a hidden tool, so give each one an entry with a role that may call it, or treat it as untested.
+Don't take the list from `tools/list`, which hides the same tools. This check compares names. It doesn't call a tool with `allow = []`, so it can't show that a hidden one is out of reach. The option takes one file, so join several lists first.
 
 ## Denied writes
 
@@ -312,7 +312,7 @@ steps:
 - An alert closes when its check passes again. An `INCONCLUSIVE` result, such as an outage, keeps it open.
 - The upload step may warn about an "inconsistent fingerprint value". It is harmless: the tester sets its own fingerprints, so that each alert keeps following the same check.
 - The job summary shows each tool and role. The `report-file` output is the path of the [evidence report](#evidence), to upload as an artifact. Give that step `if: always()`, so that failures are kept too.
-- `deployed-tools` takes the path of a [list of deployed tools](#deployed-tools). An empty value is an error, so an unset variable can't skip the comparison.
+- `deployed-tools`, in releases after v0.3.0, takes the path of a [list of deployed tools](#deployed-tools). An empty value is an error, so an unset variable can't skip the comparison.
 - `expected-url` stops the run before any token is sent, unless the config names exactly that URL. Keep `MCP_URL` and the tokens in a [GitHub environment](https://docs.github.com/en/actions/reference/workflows-and-actions/deployments-and-environments) that only your protected branch can use.
 - Without `expected-url`, the config alone decides which variables are sent to which server, so anyone who can edit it can take the tokens. With it, someone who can edit the workflow file still can. Run the Action on pushes to a protected branch or on deployments, not on pull requests, and never with `pull_request_target` on a pull request's code.
 

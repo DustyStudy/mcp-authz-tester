@@ -175,12 +175,14 @@ def add_deployed(config: Config, path: Path) -> Config:
         raise ConfigError("a list of deployed tools needs an access policy to compare it with")
     try:
         content = path.read_bytes()
-        lines = content.decode("utf-8-sig").splitlines()  # PowerShell may write a BOM
+        lines = content.decode("utf-8-sig").split("\n")  # PowerShell may write a BOM
     except (OSError, ValueError) as e:
         raise ConfigError(f"cannot read the deployed tools: {e}") from None
-    names = frozenset(name for line in lines if (name := line.strip()))
+    names = frozenset(name for line in lines if (name := line.strip(" \t\r")))
     if not names:
         raise ConfigError("the list of deployed tools is empty")
+    if not all(name.isprintable() for name in names):
+        raise ConfigError("the names of deployed tools must not hold control characters")
     if any(name[0] in "[]{}\"'" for name in names):
         raise ConfigError("the deployed tools must be plain names, one on each line, not JSON")
     return replace(config, deployed=names, deployed_sha256=hashlib.sha256(content).hexdigest())

@@ -449,6 +449,9 @@ def test_redirect_is_no_refusal_whatever_its_body_says(body, expected):
         ({"approve", "wipe"}, ["approve"], Verdict.FAIL, "does not list 1: 'wipe'"),
         ({"approve", "wipe"}, None, Verdict.FAIL, "'wipe'"),  # even if the server is down
         ({"approve", "old"}, ["approve"], Verdict.PASS, "offered to no role: 'old'"),
+        # The policy lets a role call "approve", which this server hides or does not have.
+        ({"approve", "old"}, ["old"], Verdict.INCONCLUSIVE, "these tools: 'approve'"),
+        ({"approve"}, [], Verdict.INCONCLUSIVE, "these tools: 'approve'"),
         ({"old"}, ["approve", "old"], Verdict.INCONCLUSIVE, "lacks some that the server"),
         ({"approve"}, None, Verdict.INCONCLUSIVE, "no full list"),
         (None, ["approve"], Verdict.INCONCLUSIVE, "none of the roles these tools: 'old'"),
@@ -460,7 +463,7 @@ def test_policy_is_compared_with_the_deployed_tools(deployed, offered, expected,
 
     def answer(method, _):
         if method == "tools/list":
-            return tool_list(*offered) if offered else (500, {}, b"")
+            return (500, {}, b"") if offered is None else tool_list(*offered)
         return None
 
     names = None if deployed is None else frozenset(deployed)
