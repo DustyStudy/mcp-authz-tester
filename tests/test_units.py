@@ -1,0 +1,101 @@
+import pytest
+from mcp import MCPError
+
+from mcp_authz_tester import cli
+from mcp_authz_tester.checks import Reply, Result, Verdict, _failure, _verdict
+from mcp_authz_tester.config import Check, ConfigError, load
+
+P, F, I = Verdict.PASS, Verdict.FAIL, Verdict.INCONCLUSIVE  # noqa: E741
+
+
+@pytest.mark.parametrize(
+    ("reply", "audience", "scope", "cross_user"),
+    [
+        (Reply.EXPOSED, F, F, F),
+        (Reply.EMPTY, F, I, P),
+        (Reply.REFUSED, I, P, P),
+        (Reply.FORBIDDEN, P, P, P),
+        (Reply.UNAUTHORIZED, P, I, I),
+        (Reply.ERROR, I, I, I),
+    ],
+)
+def test_verdict_table(reply, audience, scope, cross_user):
+    got = [_verdict(kind, reply) for kind in ("audience", "scope", "cross_user")]
+    assert got == [audience, scope, cross_user]
+
+
+@pytest.mark.parametrize(
+    ("error", "status", "reply"),
+    [
+        (RuntimeError(), 401, Reply.UNAUTHORIZED),
+        (RuntimeError(), 403, Reply.FORBIDDEN),
+        (MCPError(-32602, "x"), 200, Reply.REFUSED),
+        (MCPError(-32602, "x"), 400, Reply.REFUSED),
+        (MCPError(-32001, "x"), 200, Reply.REFUSED),
+        (MCPError(-32603, "x"), 200, Reply.ERROR),
+        (MCPError(-32001, "x"), 429, Reply.ERROR),
+        (RuntimeError(), 503, Reply.ERROR),
+        (TimeoutError(), 200, Reply.ERROR),
+    ],
+)
+def test_failures_are_classified(error, status, reply):
+    assert _failure(error, status)[0] is reply
+
+
+@pytest.mark.parametrize(("found", "code"), [([P], 0), ([P, I], 2), ([P, I, F], 1)])
+def test_exit_code(found, code):
+    check = Check("scope", "t", "a", "b", "m")
+    assert cli.report([Result(check, v, "") for v in found]) == code
+
+
+GOOD = """
+url = "https://mcp.example.com/mcp"
+[tokens]
+a = "TOKEN_A"
+b = "TOKEN_B"
+[[check]]
+kind = "scope"
+tool = "t"
+allowed = "a"
+denied = "b"
+marker = "done"
+"""
+
+
+@pytest.fixture
+def write(tmp_path, monkeypatch):
+    monkeypatch.setenv("TOKEN_A", "secret-a")
+    monkeypatch.setenv("TOKEN_B", "secret-b")
+
+    def _write(text):
+        path = tmp_path / "authz.toml"
+        path.write_text(text, encoding="utf-8")
+        return path
+
+    return _write
+
+
+def test_good_config_loads_and_hides_tokens(write):
+    config = load(write(GOOD))
+    assert config.tokens == {"a": "secret-a", "b": "secret-b"}
+    assert "secret" not in repr(config)
+
+
+@pytest.mark.parametrize(
+    ("old", "new", "message"),
+    [
+        ('kind = "scope"', 'kind = "audience"', "top-level audience"),
+        ('kind = "scope"', 'kind = "other"', "kind must be"),
+        ('tool = "t"', 'tool = "t"\ntol = "x"', "unknown key tol"),
+        ('denied = "b"', 'denied = "c"', "no token named"),
+        ('denied = "b"', 'denied = "a"', "same token"),
+        ('marker = "done"', 'marker = "done"\nargs = { x = "done" }', "marker must not"),
+        ('marker = "done"', "", "marker must be"),
+        ("https://", "ftp://", "url must be"),
+        ('"TOKEN_B"', '"pasted-secret-value"', "not set"),
+    ],
+)
+def test_bad_config_is_refused(write, old, new, message):
+    with pytest.raises(ConfigError, match=message) as e:
+        load(write(GOOD.replace(old, new)))
+    assert "pasted-secret-value" not in str(e.value)

@@ -1,10 +1,9 @@
 # Risky paths: CI, Claude settings and hooks, the checks that define done, review rules,
 # and dependency pins. Code-owner review is not required (solo repo); this file documents
 # what to read closely. Require it once a second maintainer exists.
-# TODO after generating a repo: add this repo's dependency manifests (requirements*.txt,
-# .terraform.lock.hcl, package-lock.json ...) and delete lines for paths it doesn't have.
 /.github/             @DustyStudy
 /.claude/             @DustyStudy
 /scripts/check.sh     @DustyStudy
-/tests/acceptance/    @DustyStudy
 /REVIEW.md            @DustyStudy
+/pyproject.toml       @DustyStudy
+/requirements-dev.txt @DustyStudy
