@@ -84,6 +84,8 @@ def token(cognito, pool: str, client: str, user: str) -> str:
 
 
 def main() -> int:
+    # Before the sign-in: boto3's debug log holds passwords, and the MCP client's can repeat a token.
+    logging.disable(logging.CRITICAL)
     raw = subprocess.run(  # noqa: S603
         ["terraform", "output", "-json"],  # noqa: S607
         cwd=Path(__file__).parent,
@@ -99,8 +101,6 @@ def main() -> int:
         for user in (r.check.allowed for r in rules)
     }
     config = Config(out["gateway_url"], None, tokens, sequences=rules, session_header=SESSION)
-    # As in cli.py: the MCP client logs parts of bad responses, and one could repeat a token.
-    logging.disable(logging.CRITICAL)
     results: list[Result] = asyncio.run(run(config))
     report(results)
     expected = [verdict for _, pair in RULES for verdict in pair]
