@@ -230,9 +230,10 @@ The lab uses throwaway passwords and listens on loopback only.
 
 - It tests the calls you list. `coverage` sees only the tools the server lists for your roles, so a tool that is hidden from all of them but still callable goes unnoticed.
 - It supports MCP over Streamable HTTP, not stdio.
+- It never follows a redirect, so that a token goes only to the URL in the config. If a check reports HTTP 307 or 308, use the final URL. Proxy variables such as `HTTPS_PROXY` apply to `https` URLs only.
 - `audience` needs JWT access tokens, because it compares their issuer, audience and scopes. Opaque tokens give `INCONCLUSIVE`. It can't verify signatures, so use a denied token that works at its own service. Roles and custom permission claims are not compared.
 - Without `refusal`, a tool that fails for another reason, only for the denied user, looks the same as a refusal. So does an expired opaque token if the server accepts it at first and rejects it inside the tool.
-- Without `refusal`, `cross_user` passes when the denied call succeeds without the marker, because that is how a search hides another user's data. Pick a marker that is in the data itself.
+- Without `refusal`, `cross_user` passes when the denied call succeeds without the marker, because that is how a search hides another user's data. Pick a marker that is in the data itself. With `refusal`, a successful call whose text matches also passes, so use `scope` or a `[[tool]]` entry for tools that change data.
 - It looks for the marker in the tool's result or MCP error, not in log messages or in the body of an HTTP error.
 - It doesn't check whether your server forwards the user's token to other services. That can't be seen from outside.
 
