@@ -9,11 +9,16 @@ from notes_server import FLAWS, mint, serve
 
 from mcp_authz_tester import cli
 from mcp_authz_tester.checks import Verdict, run
-from mcp_authz_tester.config import Config
+from mcp_authz_tester.config import Config, Tool
 
 
 def verdicts(config: Config) -> dict[str, Verdict]:
-    return {r.check.kind: r.verdict for r in asyncio.run(run(config))}
+    """The worst verdict of each kind of check."""
+    found: dict[str, list[Verdict]] = {}
+    for r in asyncio.run(run(config)):
+        found.setdefault(r.check.kind, []).append(r.verdict)
+    order = (Verdict.FAIL, Verdict.INCONCLUSIVE, Verdict.PASS)
+    return {kind: next(v for v in order if v in got) for kind, got in found.items()}
 
 
 @pytest.fixture(scope="module")
@@ -22,11 +27,25 @@ def correct():
         yield demo.config(url)
 
 
-@pytest.mark.parametrize("flaw", FLAWS)
-def test_each_flaw_fails_only_its_own_check(flaw):
+@pytest.mark.parametrize(
+    ("flaw", "failing"),
+    [
+        ("audience", {"audience"}),
+        ("scope", {"scope", "access"}),
+        ("cross_user", {"cross_user"}),
+        ("signature", {"token"}),
+        ("new_tool", {"coverage"}),
+    ],
+)
+def test_each_flaw_fails_only_its_own_checks(flaw, failing):
     with serve([flaw]) as url:
         got = verdicts(demo.config(url))
-    assert got == {k: Verdict.FAIL if k == flaw else Verdict.PASS for k in FLAWS}
+    kinds = ("audience", "scope", "cross_user", "token", "coverage", "access")
+    assert got == {k: Verdict.FAIL if k in failing else Verdict.PASS for k in kinds}
+
+
+def test_every_flaw_has_a_test():
+    assert set(FLAWS) == {"audience", "scope", "cross_user", "signature", "new_tool"}
 
 
 def test_correct_server_passes(correct):
@@ -44,14 +63,16 @@ def test_correct_server_passes(correct):
 )
 def test_unusable_token_is_never_a_pass(correct, name, token):
     config = replace(correct, tokens={**correct.tokens, name: token()})
-    used = [r for r in asyncio.run(run(config)) if name in (r.check.allowed, r.check.denied)]
+    results = [r for r in asyncio.run(run(config)) if r.check.kind != "access"]
+    used = [r for r in results if name in (r.check.allowed, r.check.denied)]
     assert used and {r.verdict for r in used} == {Verdict.INCONCLUSIVE}
 
 
 def test_server_down_and_wrong_tool_are_inconclusive(correct):
     down = replace(correct, url="http://127.0.0.1:9/mcp")
     assert set(verdicts(down).values()) == {Verdict.INCONCLUSIVE}
-    typo = replace(correct, checks=tuple(replace(c, tool="nope") for c in correct.checks))
+    checks = tuple(replace(c, tool="nope") for c in correct.checks)
+    typo = replace(correct, checks=checks, roles=(), tools=())
     assert set(verdicts(typo).values()) == {Verdict.INCONCLUSIVE}
 
 
@@ -106,3 +127,40 @@ def test_server_name_is_not_returned_data(correct):
     named = replace(correct, checks=tuple(replace(c, marker="Notes") for c in correct.checks))
     got = verdicts(named)
     assert got["scope"] is got["cross_user"] is Verdict.INCONCLUSIVE
+
+
+def rows(config: Config, kind: str) -> list[tuple[str, Verdict]]:
+    return [(r.detail, r.verdict) for r in asyncio.run(run(config)) if r.check.kind == kind]
+
+
+def test_policy_that_disagrees_with_the_server_never_passes(correct):
+    add_note = replace(correct.tools[0], allow=("alice",))  # the server lets only bob add notes
+    got = rows(replace(correct, checks=(), tools=(add_note, correct.tools[1])), "access")
+    assert [v for _, v in got] == [Verdict.FAIL, Verdict.INCONCLUSIVE]
+
+
+def test_dead_role_token_proves_nothing(correct):
+    tokens = {**correct.tokens, "alice": mint("alice", "notes:read", ttl=-60)}
+    config = replace(correct, tokens=tokens, checks=())
+    assert verdicts(config) == {"coverage": Verdict.INCONCLUSIVE, "access": Verdict.INCONCLUSIVE}
+
+
+def test_policy_naming_a_tool_the_server_does_not_have_is_inconclusive(correct):
+    config = replace(correct, checks=(), tools=(*correct.tools, Tool("gone", (), None)))
+    assert verdicts(config)["coverage"] is Verdict.INCONCLUSIVE
+
+
+@pytest.mark.parametrize(
+    ("ttl", "scope", "expected"),
+    [
+        (-3600, "notes:read", Verdict.PASS),
+        (-60, "notes:read", Verdict.INCONCLUSIVE),  # a server may allow for clock skew
+        (300, "notes:read", Verdict.INCONCLUSIVE),
+        (-3600, "other", Verdict.INCONCLUSIVE),
+    ],
+)
+def test_expired_token_row(correct, ttl, scope, expected):
+    tokens = {**correct.tokens, "old": mint("alice", scope, ttl=ttl)}
+    check = replace(correct.checks[3], denied="old")
+    config = replace(correct, tokens=tokens, checks=(check,), roles=(), tools=())
+    assert [v for _, v in rows(config, "token")] == [Verdict.PASS] * 3 + [expected]

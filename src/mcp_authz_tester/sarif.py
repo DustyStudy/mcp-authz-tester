@@ -15,6 +15,9 @@ RULES = {
     "audience": ("Token audience check did not pass", "8.1", "cwe-863"),
     "scope": ("Tool scope check did not pass", "8.1", "cwe-862"),
     "cross_user": ("Per-user access check did not pass", "7.5", "cwe-639"),
+    "token": ("Bad-token check did not pass", "9.1", "cwe-287"),
+    "access": ("Access policy check did not pass", "8.1", "cwe-862"),
+    "coverage": ("The access policy does not cover every tool", "5.3", "cwe-862"),
 }
 
 

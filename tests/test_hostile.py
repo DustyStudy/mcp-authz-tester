@@ -11,12 +11,13 @@ import threading
 import time
 from pathlib import Path
 
+import jwt
 import pytest
 import uvicorn
 
 from mcp_authz_tester import checks, cli
 from mcp_authz_tester.checks import Verdict
-from mcp_authz_tester.config import Check, Config
+from mcp_authz_tester.config import Check, Config, Tool
 
 INIT = {
     "protocolVersion": "2025-11-25",
@@ -204,3 +205,89 @@ def test_echoed_token_is_not_printed(tmp_path):
         )
     assert done.returncode == 2 and "INCONCLUSIVE" in done.stdout
     assert "-token" not in done.stdout + done.stderr
+
+
+def run(answer, checks_=(), tools=(), tokens=None):
+    tokens = tokens or {"good": "good-token", "bad": "bad-token"}
+    with serve(answer) as url:
+        config = Config(url, None, tokens, checks_, ("bad", "good") if tools else (), tools)
+        return asyncio.run(checks.run(config))
+
+
+def tool_list(*names, cursor=None):
+    tools = [{"name": n, "inputSchema": {"type": "object"}} for n in names]
+    return {"result": {"tools": tools, **({"nextCursor": cursor} if cursor else {})}}
+
+
+LISTED = Tool("approve", ("good",), None)
+
+
+@pytest.mark.parametrize("token", ["good-token", jwt.encode({"exp": 1}, "k" * 32)])
+def test_server_that_accepts_any_token_fails_every_row(token):
+    tokens = {"good": token, "old": jwt.encode({"exp": 2}, "k" * 32)}
+    check = Check("token", "approve", "good", "old", "SECRET")
+    results = run(lambda method, _: OK if method == "tools/call" else None, (check,), (), tokens)
+    assert len(results) == (4 if "." in token else 3)
+    assert {r.verdict for r in results} == {Verdict.FAIL}
+
+
+def test_bad_token_check_needs_a_working_token():
+    check = Check("token", "approve", "good", "", "SECRET")
+    results = run(lambda method, _: (403, {}, b""), (check,))
+    assert {r.verdict for r in results} == {Verdict.INCONCLUSIVE}
+
+
+def test_new_tool_is_found_on_a_later_page_and_for_one_role_only():
+    pages = [tool_list("approve", cursor="2"), tool_list("backdoor")]
+
+    def answer(method, denied):
+        if method != "tools/list":
+            return None
+        return tool_list("approve") if denied else pages.pop(0)
+
+    [coverage] = run(answer, tools=(LISTED,))
+    assert coverage.verdict is Verdict.FAIL
+    assert "'backdoor'" in coverage.detail
+
+
+@pytest.mark.parametrize("reply", [(403, {}, b""), (500, {}, b""), (200, JSON, b"{oops")])
+def test_missing_tool_list_is_inconclusive(reply, monkeypatch):
+    monkeypatch.setattr(checks, "TIMEOUT_S", 3.0)
+
+    def answer(method, denied):
+        if method == "tools/list":
+            return reply if denied else tool_list("approve")
+        return None
+
+    [coverage] = run(answer, tools=(LISTED,))
+    assert coverage.verdict is Verdict.INCONCLUSIVE
+
+
+def test_endless_tool_list_stops(monkeypatch):
+    monkeypatch.setattr(checks, "TIMEOUT_S", 1.0)
+    answer = {"tools/list": tool_list("approve", cursor="again")}.get
+    [coverage] = run(lambda method, _: answer(method), tools=(LISTED,))
+    assert coverage.verdict is Verdict.INCONCLUSIVE
+
+
+def test_tool_names_from_the_server_cannot_forge_output():
+    names = tool_list("a\n::error::x", "Bearer good-token", "x" * 5000)
+    [coverage] = run(lambda method, _: names if method == "tools/list" else None, tools=(LISTED,))
+    assert coverage.verdict is Verdict.FAIL
+    assert "\n" not in coverage.detail and "good-token" not in coverage.detail
+    assert len(coverage.detail) < 500
+
+
+def test_policy_calls_refused_roles_first_and_needs_one_working_call():
+    seen = []
+
+    def answer(method, denied):
+        if method != "tools/call":
+            return None
+        seen.append("bad" if denied else "good")
+        return text("no", is_error=True)
+
+    tool = Tool("approve", ("good",), "SECRET")
+    results = [r for r in run(answer, tools=(tool,)) if r.check.kind == "access"]
+    assert seen == ["bad", "good"]
+    assert [r.verdict for r in results] == [Verdict.INCONCLUSIVE] * 2

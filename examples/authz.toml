@@ -2,6 +2,9 @@
 url = "https://mcp.example.com/mcp"
 audience = "https://mcp.example.com/mcp"
 
+# The tokens that the access policy at the end of this file decides about.
+roles = ["alice", "bob"]
+
 # Token name = environment variable that holds it. Never put a token in this file.
 [tokens]
 alice = "ALICE_TOKEN"                  # a normal user
@@ -34,3 +37,23 @@ args = { note_id = "n1" }
 allowed = "alice"
 denied = "bob"
 marker = "Q3 budget"
+
+# No token, an altered one and an unsigned one must be rejected.
+[[check]]
+kind = "token"
+tool = "read_note"
+args = { note_id = "n1" }
+allowed = "alice"
+marker = "Q3 budget"
+
+# The access policy: every tool on the server, and the roles that may call it.
+[[tool]]
+name = "add_note"
+allow = ["bob"]
+args = { text = "hello" }
+marker = "Note added"
+
+[[tool]]
+name = "read_note"
+allow = ["alice", "bob"]
+untested = "covered by the cross_user check"

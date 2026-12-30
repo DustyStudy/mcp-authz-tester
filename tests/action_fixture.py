@@ -1,5 +1,6 @@
 """For CI: serve the demo server and hand the job a config and tokens. Usage: FLAWS|correct."""
 
+import json
 import os
 import sys
 import time
@@ -9,14 +10,25 @@ import demo
 from notes_server import AUDIENCE, FLAWS, serve
 
 
+def _args(args: dict[str, str]) -> str:
+    return "args = { " + ", ".join(f'{key} = "{value}"' for key, value in args.items()) + " }"
+
+
 def config_text(url: str) -> str:
-    lines = [f'url = "{url}"', f'audience = "{AUDIENCE}"', "", "[tokens]"]
+    lines = [f'url = "{url}"', f'audience = "{AUDIENCE}"']
+    lines += [f"roles = {json.dumps(demo.ROLES)}", "", "[tokens]"]
     lines += [f'{name} = "{name.upper()}"' for name in demo.config(url).tokens]
     for check in demo.CHECKS:
-        args = ", ".join(f'{key} = "{value}"' for key, value in check.args.items())
-        lines += ["", "[[check]]", f"args = {{ {args} }}"]
+        lines += ["", "[[check]]", _args(check.args)]
         for key in ("kind", "tool", "allowed", "denied", "marker"):
-            lines.append(f'{key} = "{getattr(check, key)}"')
+            if value := getattr(check, key):
+                lines.append(f'{key} = "{value}"')
+    for tool in demo.POLICY:
+        lines += ["", "[[tool]]", f'name = "{tool.name}"', f"allow = {json.dumps(tool.allow)}"]
+        if tool.marker:
+            lines += [_args(tool.args), f'marker = "{tool.marker}"']
+        else:
+            lines.append('untested = "the cross_user check covers it"')
     return "\n".join(lines) + "\n"
 
 

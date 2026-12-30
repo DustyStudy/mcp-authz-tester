@@ -27,8 +27,10 @@ def test_cli_writes_one_alert_per_failure_at_its_check(tmp_path, monkeypatch):
         assert cli.main() == 1
     written = (tmp_path / "out.sarif").read_text(encoding="utf-8")
     alerts = results(json.loads(written))
-    assert [(a["ruleId"], a["level"]) for a in alerts] == [(flaw, "error") for flaw in FLAWS]
-    headers = [n for n, line in enumerate(text.splitlines(), 1) if line == "[[check]]"]
+    rules = ["audience", "scope", "cross_user", "token", "token", "coverage", "access"]
+    assert [(a["ruleId"], a["level"]) for a in alerts] == [(rule, "error") for rule in rules]
+    lines = [n for n, line in enumerate(text.splitlines(), 1) if line in ("[[check]]", "[[tool]]")]
+    headers = [*lines[:4], lines[3], lines[4], lines[4]]
     places = [a["locations"][0]["physicalLocation"] for a in alerts]
     assert [p["region"]["startLine"] for p in places] == headers
     assert {p["artifactLocation"]["uri"] for p in places} == {"authz.toml"}
