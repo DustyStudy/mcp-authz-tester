@@ -323,7 +323,7 @@ def test_config_is_read(tmp_path, monkeypatch):
         ('"x-session"', '"Mcp-Session-Id"', "session_header"),
         ('"x-session"', '"x: y"', "session_header"),
         ('"x-session"', '"Transfer-Encoding"', "session_header"),
-        ("[[sequence]]", SHARED_USER_CHECK, "no check and no role"),
+        ("[[sequence]]", SHARED_USER_CHECK, "no check, role or effect"),
         ("bypass = true", SECOND_RULE, "sequence 2: an earlier sequence"),
     ],
 )
