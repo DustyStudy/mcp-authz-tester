@@ -2,8 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
-import json
 from importlib.metadata import version
 from pathlib import PurePath
 from typing import Any
@@ -61,13 +59,8 @@ def _result(result: Result, config: PurePath) -> dict[str, Any]:
     failed = result.verdict is Verdict.FAIL
     check = result.check
     # Several results can share one line, and an alert should survive edits above that line.
-    identity = json.dumps(
-        [check.kind, check.tool, check.args, check.allowed, check.denied], default=str
-    )
     return {
-        "partialFingerprints": {
-            "primaryLocationLineHash": hashlib.sha256(identity.encode()).hexdigest()
-        },
+        "partialFingerprints": {"primaryLocationLineHash": result.id},
         "ruleId": check.kind,
         "level": "error" if failed else "warning",
         "message": {

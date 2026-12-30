@@ -60,7 +60,7 @@ async def main() -> int:
         ],
         ("alice", "bob_phone"),
         Tool("status", ("alice", "bob_phone"), "lab-status-ok"),
-        Tool("read_phone", ("bob_phone",), "555-0100"),
+        Tool("read_phone", ("bob_phone",), "555-0100", refusal="Unknown tool"),
     )
     servers = [
         ("FastMCP, audience not set", config(18001, *fastmcp), 1),
@@ -75,7 +75,7 @@ async def main() -> int:
                 ],
                 ("alice", "bob"),
                 Tool("whoami", ("alice", "bob"), "authenticated"),
-                Tool("echo", ("bob",), "LAB", shout),
+                Tool("echo", ("bob",), "LAB", shout, refusal="insufficient group membership"),
             ),
             0,
         ),
@@ -89,7 +89,9 @@ async def main() -> int:
                     Check("cross_user", "search", "bob", "alice", "1200 EUR", {"query": "travel"}),
                 ],
                 everyone,
-                Tool("approve_document", ("carol",), "approved", pending),
+                Tool(
+                    "approve_document", ("carol",), "approved", pending, refusal="may not approve"
+                ),
                 Tool("add_document", ("alice", "bob"), None),
                 Tool("list_documents", everyone, None),
                 Tool("search", everyone, None),

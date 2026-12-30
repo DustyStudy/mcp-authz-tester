@@ -9,16 +9,19 @@ from mcp_authz_tester.checks import run
 from mcp_authz_tester.cli import report
 from mcp_authz_tester.config import Check, Config, Tool
 
+NO_SCOPE = "needs the notes:write scope"  # only this refusal counts
 CHECKS = (
     Check("audience", "read_note", "alice", "alice_billing", "budget", {"note_id": "n1"}),
-    Check("scope", "add_note", "bob", "alice", "Note added", {"text": "hello"}),
-    Check("cross_user", "read_note", "alice", "bob", "budget", {"note_id": "n1"}),
+    Check("scope", "add_note", "bob", "alice", "Note added", {"text": "hello"}, refusal=NO_SCOPE),
+    Check(
+        "cross_user", "read_note", "alice", "bob", "budget", {"note_id": "n1"}, refusal="No note"
+    ),
     Check("token", "read_note", "alice", "", "budget", {"note_id": "n1"}),
 )
 ROLES = ("alice", "bob")
 POLICY = (
-    Tool("add_note", ("bob",), "Note added", {"text": "hello"}),
-    Tool("read_note", ("alice", "bob"), None),  # untested here: the cross_user check covers it
+    Tool("add_note", ("bob",), "Note added", {"text": "hello"}, refusal=NO_SCOPE),
+    Tool("read_note", ("alice", "bob"), None, untested="covered by the cross_user check"),
 )
 
 

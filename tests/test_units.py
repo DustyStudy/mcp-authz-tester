@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 from pathlib import Path
 
 import jwt
@@ -49,7 +50,7 @@ def test_verdict_table(reply, audience, scope, cross_user):
     ],
 )
 def test_failures_are_classified(error, status, reply):
-    assert _failure(error, status, "marker")[0] is reply
+    assert _failure(error, status, Check("scope", "t", "a", "b", "marker"))[0] is reply
 
 
 @pytest.mark.parametrize(("found", "code"), [([P], 0), ([P, I], 2), ([P, I, F], 1)])
@@ -113,6 +114,19 @@ def test_good_config_loads_and_hides_tokens(write):
             "nested|cannot read",
         ),
         ("https://", "ftp://", "url must be"),
+        ('marker = "done"', 'marker = "done"\nrefusal = ""', "refusal must be"),
+        ('marker = "done"', 'marker = "done"\nrefusal = "not done"', "hold each other"),
+        (
+            'marker = "done"',
+            'marker = "done"\nrefusal = "t"',
+            "refusal must not appear in the tool",
+        ),
+        (
+            'marker = "done"',
+            'marker = "done"\nrefusal = "no"\nargs = { x = "nope" }',
+            "refusal must not appear in args",
+        ),
+        ('kind = "scope"', 'kind = "token"\nrefusal = "no"', "'refusal'"),
         ('"TOKEN_B"', '"pasted-secret-value"', "not set"),
     ],
 )
@@ -240,3 +254,24 @@ def test_made_tokens_keep_the_header_and_only_the_signature_changes(headers):
 def test_expired_token_from_another_key_proves_nothing():
     new, old = (jwt.encode({"sub": "x"}, "k" * 32, headers={"kid": kid}) for kid in ("2", "1"))
     assert checks._differs(new, old) and not checks._differs(new, new)
+
+
+def test_config_hash_is_that_of_the_file(write):
+    path = write(GOOD)
+    assert load(path).sha256 == hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize(
+    ("option", "message"),
+    [
+        ("--expect-url=https://other.example.com/mcp", "not the expected one"),
+        ("--expect-url=", "not the expected one"),  # an unset CI variable
+        ("--expect-url=https://mcp.example.com/mcp/", "not the expected one"),
+        ("--deployment=a\nb", "line breaks"),
+    ],
+)
+def test_nothing_is_sent_when_an_option_does_not_fit(write, monkeypatch, capsys, option, message):
+    monkeypatch.setattr(cli, "run", lambda _: pytest.fail("the server was called"))
+    monkeypatch.setattr("sys.argv", ["x", str(write(GOOD)), option])
+    assert cli.main() == 2
+    assert message in capsys.readouterr().err
