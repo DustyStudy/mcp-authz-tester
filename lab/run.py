@@ -9,7 +9,7 @@ from mcp.client.streamable_http import streamable_http_client
 
 from mcp_authz_tester.checks import run
 from mcp_authz_tester.cli import report
-from mcp_authz_tester.config import Check, Config, Tool
+from mcp_authz_tester.config import Check, Config, ConfigError, Effect, Tool, _identities
 
 TOKENS = {
     "alice": ("mcp-client", "alice", "openid"),
@@ -43,10 +43,21 @@ async def pending_document(url: str, bearer: str) -> str:
 
 async def main() -> int:
     tokens = {name: token(*login) for name, login in TOKENS.items()}
+    _identities({name: {"preferred_username": TOKENS[name][1]} for name in tokens}, tokens)
+    try:
+        _identities({"bob": {"preferred_username": "bob"}}, {"bob": tokens["carol"]})
+    except ConfigError as e:
+        print(f"Wrong user is refused: {e}")
+    else:
+        print("NOT as expected: a token for the wrong user was accepted")
+        return 1
     trimrag_url = "http://localhost:18004/mcp"
     pending = {"doc_id": await pending_document(trimrag_url, tokens["alice"])}
     shout = {"message": "lab", "uppercase": True}
     everyone = ("alice", "bob", "carol")
+    # Carol approves uploads, so she sees everyone's, but she may not upload.
+    upload = {"title": "Lab {unique}", "text": "Pager notes", "principals": ["engineering"]}
+    uploaded = Effect(Check("effect", "list_documents", "carol", "", "Lab {unique}"))
 
     def config(port: int, checks: list[Check], roles: tuple[str, ...], *tools: Tool) -> Config:
         return Config(
@@ -87,6 +98,16 @@ async def main() -> int:
                     Check("audience", "list_documents", "alice", "alice_billing", "Deployment"),
                     Check("token", "list_documents", "alice", "", "Deployment"),
                     Check("cross_user", "search", "bob", "alice", "1200 EUR", {"query": "travel"}),
+                    Check(
+                        "scope",
+                        "add_document",
+                        "alice",
+                        "carol",
+                        "pending",
+                        upload,
+                        refusal="may not upload",
+                        effect=uploaded,
+                    ),
                 ],
                 everyone,
                 Tool(

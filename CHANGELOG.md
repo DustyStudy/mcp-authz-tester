@@ -2,10 +2,11 @@
 
 What changed in each release, and what to do when you upgrade.
 
-## Unreleased
+## v0.3.0 (2026-12-30)
 
 - **Token identity.** `[claims.NAME]` lists claims a token must have, such as `sub` or a tenant. If one doesn't match, the run stops with exit code 2 before any call. See [Test your server](README.md#test-your-server).
 - **Denied writes.** `effect` on a `[[tool]]` entry, or on a `scope` or `cross_user` check, reads the data back after a denied call and fails if the call took effect anyway. See [Denied writes](README.md#denied-writes).
+- **Tested with** trimrag: a refused upload left nothing behind, checked with tokens from Keycloak.
 
 Existing config files work unchanged, and check IDs stay the same.
 
