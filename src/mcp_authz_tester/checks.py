@@ -254,25 +254,32 @@ async def _judge_sequence(config: Config, sequence: Sequence) -> list[Result]:
     if sequence.rule == "only_after":
         way = f"before {ascii(check.steps[-1].tool)} answered"
         refused = _verdict(check.kind, first[0], strict=True) is Verdict.PASS
-        early = reused = None
+        early = None
         if sequence.bypass and refused:
             early = await _call(config.url, token, check, header, early=True)
-        if sequence.other_args is not None:
-            other = replace(check, args=sequence.other_args)
-            if refused:  # before the call that must work, which may use up what the steps allow
-                reused = await _call(config.url, token, other, header)
-        then = await _call(config.url, token, check, header)
+        if sequence.other_args is None:
+            then = await _call(config.url, token, check, header)
+        else:
+            other = replace(check, args=sequence.other_args, denied=f"with other arguments {after}")
+            if refused:
+                tried: list[tuple[Reply, str]] = []
+                # Both calls after one run of the steps, or the steps could have allowed the
+                # second call without yet allowing the first.
+                then = await _call(config.url, token, check, header, other=other, tried=tried)
+                result = judge(other.denied, tried[0] if tried else then, f"{after} and it", then)
+                if result.verdict is Verdict.PASS and tried[0][0] is not first[0]:
+                    detail = f"{result.detail}, unlike the call {before}, which {first[0]}"
+                    result = replace(result, verdict=Verdict.INCONCLUSIVE, detail=detail)
+            else:
+                then = Reply.ERROR, ""
+                detail = f"the call {other.denied} was not tried, because the rule itself was not"
+                result = Result(other, Verdict.INCONCLUSIVE, f"{detail} shown to work")
+            others = [replace(result, check=other)]
+            if then != WORKS:  # the other call may have used up or cancelled what the steps allow
+                then = await _call(config.url, token, check, header)
         results = [judge(before, first, after, then)]
         if early:
             results.append(judge(way, early, after, then))
-        if sequence.other_args is not None:
-            when = f"with other arguments {after}"
-            if reused:
-                result = judge(when, reused, after, then)
-            else:
-                detail = f"the call {when} was not tried, because the rule itself was not shown"
-                result = Result(check, Verdict.INCONCLUSIVE, f"{detail} to work")
-            others = [replace(result, check=replace(other, denied=when))]
     else:
         way = f"in a new session after {names}"
         if first == WORKS:  # again, or a tool that works only once would look like this rule
@@ -480,11 +487,14 @@ async def _call(
     *,
     early: bool = False,
     sessions: list[str] | None = None,
+    other: Check | None = None,
+    tried: list[tuple[Reply, str]] | None = None,
 ) -> tuple[Reply, str]:
     """What the server did with one tool call, after its steps. The note never holds response text.
 
     Early: make the call while the last step is still waiting for its reply. Sessions receives any
-    session ID that the server gives out.
+    session ID that the server gives out. Other: a call to make between the steps and the call.
+    Tried receives what became of it.
     """
     connecting = 0  # HTTP status of the newest reply before any tool call
     called: dict[str, int] = {}  # HTTP status of the newest reply to a call of each tool
@@ -517,7 +527,7 @@ async def _call(
     try:
         async with (
             # The client's own timeouts restart with every byte.
-            asyncio.timeout(TIMEOUT_S * (1 + len(check.steps))),
+            asyncio.timeout(TIMEOUT_S * (1 + len(check.steps) + bool(other))),
             _http(url, token, record, session_header=session_header) as http,
             Client(
                 streamable_http_client(url, http_client=http),
@@ -532,6 +542,8 @@ async def _call(
                     outcome = Reply.ERROR, problem
                     break
             else:
+                if other and tried is not None:
+                    tried.append(await one(client, other))
                 if early:
                     outcome = await _overtake(one, client, check)
                 else:

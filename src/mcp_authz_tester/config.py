@@ -314,6 +314,8 @@ def _sequence(entry: Any, where: str, tokens: dict[str, str], line: int) -> Sequ
     if rule != "only_after":
         raise ConfigError(f"{where}: other_args works only with the rule only_after")
     other, _, _ = _call({**entry, "args": entry["other_args"]}, tool, f"{where}, other_args")
+    if set(other) != set(args):  # a missing one could be why the call is refused
+        raise ConfigError(f"{where}: other_args must repeat every argument in args")
     if other == args:
         raise ConfigError(f"{where}: other_args must differ from args")
     return Sequence(rule, check, bypass, other)

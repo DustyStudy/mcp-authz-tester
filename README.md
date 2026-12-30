@@ -240,12 +240,12 @@ marker = "Customer deleted"
 refusal = "denied by policy"
 ```
 
-The tester runs the steps, makes the call with `other_args` on the same connection and expects a refusal. Then it runs the steps again and makes the approved call, which must work.
+The tester runs the steps once, makes the call with `other_args` and expects the same kind of refusal as without the steps. Then it makes the approved call, which must work. If the plain call without the steps gets through, the other one isn't tried.
 
-- Pick a second record that exists and that nobody approved, and one you can lose: a server with this flaw really carries out the call.
-- Pick a `refusal` text that only a missing approval returns. A "not found" with the same text would look like the rule.
-- The steps run one more time than without `other_args`, and two more with `bypass`, so an approval must be repeatable.
-- Change one argument at a time, such as the amount or the recipient. A `PASS` covers only the difference you tested.
+- Pick a second record that exists, needs an approval of its own and has none, not even a pending request. Pick one you can lose: a server with this flaw really carries out the call.
+- `marker` and `refusal` must fit both records. Pick a `refusal` text that only a missing approval returns. A "not found" with the same text would look like the rule.
+- If the server cancels an approval after a wrong attempt, the result is `INCONCLUSIVE`, and the steps run once more to test the rule itself.
+- `other_args` replaces `args`, so repeat every argument. Change one at a time, such as the amount or the recipient, because a `PASS` covers only the difference you tested. Each further difference needs its own `[[sequence]]` and test user.
 
 The demo runs two such rules as [Dogwood](https://github.com/dogwood-policy/dogwood) policies in AWS's own engine, on your computer. The weak server blocks the plain attempt, but not the ways around it. It makes three mistakes. Its deletion policy accepts a request for approval, and an approval for any customer, which Dogwood's validation can't know is wrong. It also lets the caller choose the session that history is kept in:
 
