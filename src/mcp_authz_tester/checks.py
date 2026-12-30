@@ -169,6 +169,8 @@ async def _judge_sequence(config: Config, sequence: Sequence) -> list[Result]:
     """Make the call without the steps, then with them. One must work, the other be refused."""
     check, token = sequence.check, config.tokens[sequence.check.allowed]
     alone, header = replace(check, steps=()), config.session_header
+    old: list[str] = []  # MCP session IDs of the call after the steps, and of the one after that
+    new: list[str] = []
     names = ", ".join(ascii(step.tool) for step in check.steps)
 
     def judge(
@@ -198,17 +200,18 @@ async def _judge_sequence(config: Config, sequence: Sequence) -> list[Result]:
         if first == WORKS:  # again, or a tool that works only once would look like this rule
             first = await _call(config.url, token, alone, header)
         if first == WORKS:
-            then = await _call(config.url, token, check, header)
+            then = await _call(config.url, token, check, header, sessions=old)
             results = [judge(after, then, before, first)]
         else:  # so a refusal after the steps would prove nothing
             detail = f"the call {before} {first[0]}{first[1]}"
             results = [Result(replace(check, denied=after), Verdict.INCONCLUSIVE, detail)]
         if sequence.bypass and results[0].verdict is Verdict.PASS:
-            sessions: list[str] = []
-            again = await _call(config.url, token, alone, header, sessions=sessions)
+            again = await _call(config.url, token, alone, header, sessions=new)
             result = judge(way, again, before, first)
-            if result.verdict is Verdict.PASS and not header and not sessions:
-                detail = f"the call {way} was not tested: set session_header, as MCP sent no ID"
+            if result.verdict is Verdict.PASS and not header and set(new) <= set(old):
+                detail = (
+                    f"the call {way} was not tested: MCP gave it no new ID, so set session_header"
+                )
                 result = replace(result, verdict=Verdict.INCONCLUSIVE, detail=detail)
             results.append(result)
     if sequence.bypass and len(results) == 1:

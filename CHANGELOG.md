@@ -2,7 +2,7 @@
 
 What changed in each release, and what to do when you upgrade.
 
-## Unreleased
+## v0.2.0 (2026-12-30)
 
 - **Call order.** `[[sequence]]` tests that a tool works only after another one, or is blocked after it. With `bypass`, it also tries a new session, or a call made before the approval has answered. See [Call order](README.md#call-order).
 - **Session header.** `session_header` names a header that gets a new random ID on every connection, for servers that keep history per session.

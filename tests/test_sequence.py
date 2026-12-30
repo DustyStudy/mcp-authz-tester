@@ -206,6 +206,21 @@ def test_new_session_needs_something_that_names_a_session():
     assert [r.verdict for r in run(answer, rule, header="x-session")[0]] == [P, P]
 
 
+@pytest.mark.parametrize(("second", "expected"), [("s1", I), ("s2", P)])
+def test_new_session_needs_an_id_that_the_steps_did_not_have(monkeypatch, second, expected):
+    seen = iter(["s1", second])
+
+    async def call(_url, _token, check, _header, *, sessions=None):
+        if sessions is None:
+            return checks.WORKS
+        sessions.append(next(seen))
+        return checks.Reply.DENIED, ""
+
+    monkeypatch.setattr(checks, "_call", call)
+    config = Config("", None, {"a": "t"}, sequences=(Sequence("blocked_after", ACT, bypass=True),))
+    assert [r.verdict for r in asyncio.run(checks.run(config))] == [P, expected]
+
+
 def test_mcp_session_id_is_noticed():
     seen = []
     with hostile_serve(lambda *_: None) as url:

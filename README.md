@@ -10,7 +10,7 @@ Signing users in is only half of MCP security. The server must also reject token
 
 [Quick start](#quick-start) · [Test your server](#test-your-server) · [Access policy](#access-policy) · [Call order](#call-order) · [Results](#results) · [Evidence](#evidence) · [GitHub Action](#github-action) · [Tested with](#tested-with) · [Limits](#limits)
 
-**What's new:** v0.1.0 is the first release. See the [changelog](CHANGELOG.md).
+**What's new:** v0.2.0 tests [rules about call order](#call-order), such as "no deletion before approval", and tries to get around them. See the [changelog](CHANGELOG.md).
 
 A 108-second film (narrated):
 
@@ -148,9 +148,6 @@ untested = "destructive"        # listed, but never called
 
 Some rules depend on what happened earlier: no email after customer data was read, no deletion before it was approved. A `[[sequence]]` entry tests that your server, or the policy engine in front of it, enforces such a rule.
 
-> [!NOTE]
-> Call order tests are on `main` and not in a release yet. To use them in the Action, pin a commit SHA of `main`.
-
 ```toml
 # At the top of the file, only if your server reads a session ID from a header:
 session_header = "x-amzn-bedrock-agentcore-policy-session-id"
@@ -195,9 +192,9 @@ FAIL          sequence    delete_customer: the call before 'approve_deletion' an
 ```
 
 - **New session.** If the server keeps history per session and the caller picks the session ID, a new ID clears the history. That is how [temporal policies in Amazon Bedrock AgentCore](https://docs.aws.amazon.com/bedrock-agentcore/latest/devguide/policy-temporal.html#policy-temporal-security) work, so expect a `FAIL` there. It matters when the agent can choose the ID, and not when a service you trust sets it.
-- **While the step is running.** This finds policies that count a request for approval as an approval. The step has to take between about two and 30 seconds. Outside that, the result is `INCONCLUSIVE`, so leave `bypass` out for quick tools. The tester gives the step half a second to reach the server. If the server records it later than that, the check can pass wrongly.
-- With `session_header`, every connection the tester makes, for any check, sends a new random ID in that header. Steps and the call after them share a connection. Without it, and if the server gives out no MCP session ID, the new-session result is `INCONCLUSIVE`.
-- Use test accounts that nothing else uses. If the server keeps history per user, calls from an earlier run can still count, and an `only_after` rule may then fail wrongly. The config is refused if a check or role uses the same token, or if an earlier sequence calls one of the steps with it.
+- **While the step is running.** This finds policies that count a request for approval as an approval. The step has to take between about two and 30 seconds. Outside that, the result is `INCONCLUSIVE`, so leave `bypass` out for quick tools. The tester gives the step half a second to reach the server. If the server records it later than that, the check can pass wrongly. If the server finishes the step but holds back its answer, a call that is allowed by then counts as a `FAIL`.
+- With `session_header`, every connection the tester makes, for any check, sends a new random ID in that header. Steps and the call after them share a connection. Without it, and if the server gives the second connection no MCP session ID of its own, the new-session result is `INCONCLUSIVE`.
+- Use test accounts that nothing else uses. If the server keeps history per user, calls from an earlier run can still count, and an `only_after` rule may then fail wrongly. The config is refused if a check or role uses the same token, or if an earlier sequence calls one of the steps with it. If your rules affect each other through other tools, give each one its own test user.
 - With several steps, `only_after` shows that the call needs something in the list, not that it needs every step or their order.
 - For `blocked_after`, the call must work twice before the steps. A higher limit on the number of calls, refused with the same text, can still look like the rule. Pick a `refusal` text that only this rule returns if you can.
 
@@ -241,7 +238,7 @@ permissions:
 
 steps:
   - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-  - uses: DustyStudy/mcp-authz-tester@v0.1.0 # or the full commit SHA of the release
+  - uses: DustyStudy/mcp-authz-tester@v0.2.0 # or the full commit SHA of the release
     with:
       config: authz.toml
       expected-url: ${{ vars.MCP_URL }}
@@ -252,7 +249,7 @@ steps:
 ```
 
 - Access tokens usually expire within the hour, so fetch fresh ones from your identity provider in an earlier step instead of storing them. Mask each one with `echo "::add-mask::$TOKEN"` before you write it to `$GITHUB_ENV`, or later steps show it in the log. An expired JWT gives `INCONCLUSIVE`, never `PASS`.
-- Releases are immutable, so a version tag such as `v0.1.0` never moves to other code.
+- Releases are immutable, so a version tag such as `v0.2.0` never moves to other code.
 - Alerts need a public repository or GitHub Advanced Security. Without either, set `upload-sarif: "false"`: the job still fails, and the log shows the results.
 - An alert closes when its check passes again. An `INCONCLUSIVE` result, such as an outage, keeps it open.
 - The upload step may warn about an "inconsistent fingerprint value". It is harmless: the tester sets its own fingerprints, so that each alert keeps following the same check.
