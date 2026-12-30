@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import json
 import os
+import re
 import tomllib
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -27,6 +28,7 @@ class Check:
     denied: str  # name of the token whose call must be refused
     marker: str  # text only a successful call returns
     args: dict[str, Any] = field(default_factory=dict)
+    line: int = 1  # where its [[check]] is in the config file
 
 
 @dataclass(frozen=True)
@@ -39,7 +41,8 @@ class Config:
 
 def load(path: Path) -> Config:
     try:
-        doc = tomllib.loads(path.read_text(encoding="utf-8"))
+        source = path.read_text(encoding="utf-8")
+        doc = tomllib.loads(source)
     except (OSError, UnicodeDecodeError, tomllib.TOMLDecodeError) as e:
         raise ConfigError(f"cannot read {path}: {e}") from None
     _only(doc, _TOP, "config")
@@ -53,7 +56,14 @@ def load(path: Path) -> Config:
     entries = doc.get("check")
     if not isinstance(entries, list) or not entries:
         raise ConfigError("at least one [[check]] is required")
-    checks = tuple(_check(entry, i, tokens) for i, entry in enumerate(entries, 1))
+    headers = r"[ \t]*\[\[[ \t]*check[ \t]*\]\]"
+    lines = [n for n, text in enumerate(source.split("\n"), 1) if re.match(headers, text)]
+    if len(lines) != len(entries):  # written another way, such as an inline array
+        lines = [1] * len(entries)
+    checks = tuple(
+        _check(entry, i, tokens, line)
+        for i, (entry, line) in enumerate(zip(entries, lines, strict=True), 1)
+    )
     audience = _text(doc, "audience", "config") if "audience" in doc else None
     if audience is None and any(c.kind == "audience" for c in checks):
         raise ConfigError(
@@ -62,7 +72,7 @@ def load(path: Path) -> Config:
     return Config(url, audience, tokens, checks)
 
 
-def _check(entry: Any, number: int, tokens: dict[str, str]) -> Check:
+def _check(entry: Any, number: int, tokens: dict[str, str], line: int) -> Check:
     where = f"check {number}"
     if not isinstance(entry, dict):
         raise ConfigError(f"{where} must be a table")
@@ -70,7 +80,8 @@ def _check(entry: Any, number: int, tokens: dict[str, str]) -> Check:
     args = entry.get("args", {})
     if not isinstance(args, dict):
         raise ConfigError(f"{where}: args must be a table")
-    check = Check(args=args, **{k: _text(entry, k, where) for k in sorted(_CHECK - {"args"})})
+    texts = {k: _text(entry, k, where) for k in sorted(_CHECK - {"args"})}
+    check = Check(args=args, line=line, **texts)
     if check.kind not in KINDS:
         raise ConfigError(f"{where}: kind must be one of {', '.join(KINDS)}")
     for name in (check.allowed, check.denied):

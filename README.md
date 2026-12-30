@@ -4,7 +4,7 @@
 
 Signing users in is only half of MCP security. The server must also reject tokens issued for other services, enforce scopes on each tool, and keep one user out of another's data. This command-line tool makes those calls against your running server with your own test tokens and tells you which ones got through. It is for teams that run an MCP server behind OAuth.
 
-[Quick start](#quick-start) · [Test your server](#test-your-server) · [Results](#results) · [Tested with](#tested-with) · [Limits](#limits)
+[Quick start](#quick-start) · [Test your server](#test-your-server) · [Results](#results) · [GitHub Action](#github-action) · [Tested with](#tested-with) · [Limits](#limits)
 
 ## Quick start
 
@@ -67,6 +67,31 @@ mcp-authz-tester authz.toml
 | `INCONCLUSIVE` | The check proved nothing: the allowed call didn't work, a token had expired, the server returned an error, or the tokens don't fit the check. |
 
 The exit code is 0 when every check passes, 1 when any fails, and 2 when any is inconclusive or the config is unusable, so a CI job never goes green on a check that didn't run.
+
+## GitHub Action
+
+Run the same checks after each deployment to a test environment. Each failure becomes a code scanning alert on its check in your config file, and the job fails.
+
+```yaml
+permissions:
+  contents: read
+  security-events: write # to upload the alerts
+
+steps:
+  - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+  - uses: DustyStudy/mcp-authz-tester@<commit SHA>
+    with:
+      config: authz.toml
+    env: # the variables that [tokens] in your config names
+      ALICE_TOKEN: ${{ secrets.ALICE_TOKEN }}
+      BOB_TOKEN: ${{ secrets.BOB_TOKEN }}
+```
+
+- Access tokens usually expire within the hour, so fetch fresh ones from your identity provider in an earlier step instead of storing them. An expired token gives `INCONCLUSIVE`, never `PASS`.
+- Alerts need a public repository or GitHub Advanced Security. Without either, set `upload-sarif: "false"`: the job still fails, and the log shows the results.
+- Workflows for pull requests from forks get no secrets, so the job fails there. Run it on pushes or deployments.
+
+[`action.yml`](action.yml) lists every input and output. Other CI systems can run `mcp-authz-tester authz.toml --sarif results.sarif`.
 
 ## Tested with
 
