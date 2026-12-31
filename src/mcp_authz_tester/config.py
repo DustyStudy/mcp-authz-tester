@@ -110,7 +110,7 @@ class Config:
     deployed_sha256: str = ""  # of the file that lists them
 
 
-def load(path: Path) -> Config:
+def load(path: Path, expected_url: str | None = None) -> Config:
     try:
         content = path.read_bytes()
         source = content.decode("utf-8")
@@ -126,6 +126,9 @@ def load(path: Path) -> Config:
     # A user name in the URL would replace the token with basic authentication.
     if parts.scheme not in ("http", "https") or not parts.hostname or "@" in parts.netloc:
         raise ConfigError("url must be an http or https URL without a user name")
+    # Before any token is read, or a changed config could still learn about them from the errors.
+    if expected_url is not None and url != expected_url:
+        raise ConfigError("url is not the expected one, so no token was sent")
     names = doc.get("tokens")
     if not isinstance(names, dict) or not names:
         raise ConfigError("[tokens] must map each token name to an environment variable")
@@ -400,6 +403,12 @@ def _token(name: str, variable: Any) -> str:
     if not value:
         # Do not echo the value given: someone may have pasted the token itself here.
         raise ConfigError(f"token {name!r}: its environment variable is not set")
+    # A server refuses such a value whatever it checks, and that would look like a good refusal.
+    if not re.fullmatch(r"[!-~]+", value) or re.search("[\"'`]", value):
+        raise ConfigError(
+            f"token {name!r}: its environment variable must hold only the token, without quotes, "
+            "spaces or a Bearer prefix"
+        )
     return value
 
 
@@ -438,19 +447,29 @@ def _decode(token: str) -> tuple[dict[str, Any], dict[str, Any]] | None:
     Unverified: they only describe the operator's own test tokens, and the tester has no key.
     A JWT library would reject unusual headers, and the token would then pass for an opaque one.
     """
-    parts = token.split(".")
-    if len(parts) != 3:
+    # Python skips characters that are not base64url. A server refuses the token for them.
+    if not re.fullmatch(r"[\w-]+=*\.[\w-]+=*\.([\w-]+=*)?", token, re.ASCII):
         return None
+    parts = token.split(".")
     try:
         header, claims = (
             json.loads(
-                base64.urlsafe_b64decode(part.rstrip("=") + "=" * (-len(part.rstrip("=")) % 4))
+                base64.urlsafe_b64decode(part.rstrip("=") + "=" * (-len(part.rstrip("=")) % 4)),
+                object_pairs_hook=_no_repeats,
             )
             for part in parts[:2]
         )
     except (ValueError, RecursionError):
         return None
     return (header, claims) if isinstance(header, dict) and isinstance(claims, dict) else None
+
+
+def _no_repeats(pairs: list[tuple[str, Any]]) -> dict[str, Any]:
+    """The server may read the other one of two claims with the same name."""
+    table = dict(pairs)
+    if len(table) != len(pairs):
+        raise ValueError("repeated name")
+    return table
 
 
 def _claims(token: str) -> dict[str, Any] | None:

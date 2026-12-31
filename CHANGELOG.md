@@ -2,6 +2,22 @@
 
 What changed in each release, and what to do when you upgrade.
 
+## Unreleased
+
+Security fixes. Each one below could give a `PASS` that proved nothing, unless it says otherwise.
+
+- **Direct calls.** If a server refuses a token while the tester connects, `audience` and `token` checks now also call the tool without connecting. A server that checks the token only while connecting gets a `FAIL`.
+- **Token values.** A token with quotes, spaces or a `Bearer` prefix stops the run with exit code 2. A JWT with stray characters or a repeated claim is not read as a JWT.
+- **Audience tokens.** Both tokens must have the same key ID and algorithm, and `scope` and `scp` both count. An `exp` or `nbf` written as text is compared too, and an unusable one counts as expired.
+- **Repeated tries.** When `other_args` or a made-up token is tried a second time, that try must be refused as well.
+- **Refusal text.** Error texts that the MCP client writes itself, such as "Not Found" for an HTTP 404, no longer count as `refusal`.
+- **Markers** are also found in the names of structured content.
+- **Large responses** are cut off at 16 MB, and compressed ones are not unpacked, so a server can't exhaust the memory.
+- **Token parts** in tool names are hidden, not only whole tokens. `--expect-url` is compared before any token is read.
+- An altered opaque token is never the same hex value in capitals, which gave a wrong `FAIL`.
+
+Existing config files work unchanged, and check IDs stay the same. Some results that were a `PASS` can now be `INCONCLUSIVE`; the reason says what to change.
+
 ## v0.4.0 (2026-12-30)
 
 - **Deployed tools.** `--deployed-tools FILE`, or `deployed-tools` in the Action, compares the access policy with the names of the tools you deployed, so `coverage` also finds a tool that is hidden from every role. See [Deployed tools](README.md#deployed-tools).

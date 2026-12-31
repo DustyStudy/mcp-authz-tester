@@ -55,9 +55,7 @@ def main() -> int:
             with contextlib.suppress(OSError):  # writing it will fail too, and say so
                 old.unlink()
     try:
-        config = load(options.config)
-        if options.expect_url is not None and config.url != options.expect_url:
-            raise ConfigError("url is not the expected one, so no token was sent")
+        config = load(options.config, options.expect_url)
         if options.deployed_tools is not None:
             config = add_deployed(config, options.deployed_tools)
         if not options.deployment.isprintable():

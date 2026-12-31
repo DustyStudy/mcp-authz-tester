@@ -116,7 +116,7 @@ mcp-authz-tester authz.toml
 
 `refusal` is a piece of text that only an authorization error returns, such as `"needs the notes:write scope"`. It is optional for `scope` and `cross_user` checks and `[[tool]]` entries, and worth setting: without it, any tool error counts as a refusal, also one from a broken test record. With it, only an error with that text or an HTTP 403 does.
 
-For the `audience` check, the denied token needs a different `aud` and every scope the allowed token has. Otherwise the server could be refusing it for its scopes.
+For the `audience` check, the denied token needs a different `aud` and every scope the allowed token has. Otherwise the server could be refusing it for its scopes. Both tokens must also be signed with the same key and algorithm.
 
 A `token` check needs only one working token. It makes the other tokens from it. Add `expired = "name"` to also test a JWT of yours that expired more than five minutes ago. Use one signed with the current key, or the server may refuse it for its key. For opaque tokens, only the missing and the altered token are tested.
 
@@ -240,7 +240,7 @@ marker = "Customer deleted"
 refusal = "denied by policy"
 ```
 
-The tester runs the steps once, makes the call with `other_args` and expects the same kind of refusal as without the steps. Then it makes the approved call, which must work, and tries the other one again. If the plain call without the steps gets through, the other one isn't tried.
+The tester runs the steps once, makes the call with `other_args` and expects the same kind of refusal as without the steps. Then it makes the approved call, which must work, and tries the other one again. Both tries must be refused that way. If the plain call without the steps gets through, the other one isn't tried.
 
 - Pick a second record that exists, needs an approval of its own and has none, not even a pending request. Pick one you can lose: a server with this flaw really carries out the call.
 - `marker` and `refusal` must fit both records. Pick a `refusal` text that only a missing approval returns. A "not found" with the same text would look like the rule.
@@ -291,6 +291,7 @@ FAIL          sequence    delete_customer: the call with other arguments after '
 These replies count as a refusal:
 
 - `audience`: only HTTP 401. A 403 says the token was accepted but lacks a permission.
+- `audience` and `token`: if the server refuses the token while the tester connects, the tester also calls the tool directly, without connecting first. If that call works, the check is a `FAIL`.
 - `token`: HTTP 401 or 403, a tool error or MCP error `-32602`.
 - `scope`, `access` and `cross_user`: a tool error, HTTP 403 or MCP error `-32602`, in reply to the tool call. Other MCP error codes can also mean an outage, so they give `INCONCLUSIVE`.
 - `sequence`: like `scope`, with `refusal` always set.
@@ -374,11 +375,14 @@ The lab uses throwaway passwords and listens on loopback only.
 - `sequence` tests only the order you write down. It can't tell why data would leave, and it doesn't try other tools that could do the same. On a live AgentCore gateway it was run with three rules and one Lambda target (30 December 2026, [lab/agentcore](lab/agentcore/README.md)).
 - It supports MCP over Streamable HTTP, not stdio.
 - It never follows a redirect, so that a token goes only to the URL in the config. If a check reports HTTP 307 or 308, use the final URL. Proxy variables such as `HTTPS_PROXY` apply to `https` URLs only.
-- `audience` needs JWT access tokens, because it compares their issuer, audience and scopes. Opaque tokens give `INCONCLUSIVE`. It can't verify signatures, so use a denied token that works at its own service. Roles and custom permission claims are not compared.
+- `audience` needs JWT access tokens, because it compares their issuer, audience and scopes. Opaque tokens give `INCONCLUSIVE`. It compares the key ID and algorithm but can't verify signatures, so use a denied token that works at its own service. Roles and custom permission claims are not compared.
 - Without a [`claims`](#test-your-server) entry, the tester can't tell that a token is for the wrong user, and a refusal of that user can then count as a `PASS`.
 - Without `refusal`, a tool that fails for another reason, only for the denied user, looks the same as a refusal. So does an expired opaque token if the server accepts it at first and rejects it inside the tool.
 - Without `refusal`, `cross_user` passes when the denied call succeeds without the marker, because that is how a search hides another user's data. Pick a marker that is in the data itself. With `refusal`, a successful call whose text matches also passes, so use `scope`, a `[[tool]]` entry or `effect` for tools that change data.
-- It looks for the marker in the tool's result or MCP error, not in log messages or in the body of an HTTP error.
+- It looks for the marker in the tool's result or MCP error, not in log messages, in the body of an HTTP error, in fields that MCP doesn't define or in a request for more input.
+- It gives up on a response over 16 MB or a compressed one, which it never asks for. The result is then `INCONCLUSIVE`.
+- It doesn't test whether a stolen MCP session ID works without a token.
+- It hides a tool name that holds part of a token, but can't recognize a token that the server has encoded another way.
 - It doesn't check whether your server forwards the user's token to other services. That can't be seen from outside.
 
 ## Development

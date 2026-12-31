@@ -88,5 +88,5 @@ def test_ids_are_distinct_and_survive_harmless_edits():
 
 def test_empty_summary_path_means_no_summary(tmp_path, monkeypatch):
     monkeypatch.setattr("sys.argv", ["x", "authz.toml", "--summary", ""])
-    monkeypatch.setattr(cli, "load", lambda _: Config("https://h/mcp", None, {}))
+    monkeypatch.setattr(cli, "load", lambda *_: Config("https://h/mcp", None, {}))
     assert cli.main() == 0
