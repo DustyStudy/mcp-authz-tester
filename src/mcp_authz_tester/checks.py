@@ -27,13 +27,17 @@ from mcp import Client, MCPError
 from mcp.client.streamable_http import streamable_http_client
 from mcp.shared.inbound import encode_header_value
 from mcp.types import (
+    HEADER_MISMATCH,
+    INTERNAL_ERROR,
+    INVALID_REQUEST,
+    METHOD_NOT_FOUND,
     CallToolRequestParams,
     CallToolResult,
     ListToolsRequest,
     ListToolsResult,
     PaginatedRequestParams,
 )
-from mcp_types.version import HANDSHAKE_PROTOCOL_VERSIONS, LATEST_MODERN_VERSION
+from mcp_types.version import LATEST_MODERN_VERSION
 
 from mcp_authz_tester.config import UNIQUE, Check, Config, Sequence, Tool, _claims, _decode
 
@@ -68,7 +72,11 @@ class Reply(StrEnum):
 WORKS = (Reply.EXPOSED, "")
 # Error texts that the MCP client writes itself, some from the HTTP status alone. They say nothing
 # about access, even if they hold the refusal text.
-_FROM_STATUS = ("Not Found", "Session terminated", "Server returned an error response")
+_FROM_STATUS = {
+    (METHOD_NOT_FOUND, "Not Found"),
+    (INVALID_REQUEST, "Session terminated"),
+    (INTERNAL_ERROR, "Server returned an error response"),
+}
 _FROM_CLIENT = re.compile(
     r"Unexpected content type: |Failed to parse |SSE stream |server answered a request with 202"
     r"|(Sampling|Elicitation|List roots) not supported$"
@@ -291,6 +299,8 @@ async def _judge_sequence(config: Config, sequence: Sequence) -> list[Result]:
                 unproven = [
                     t for t in tried if _verdict(check.kind, t[0], strict=True) is not Verdict.PASS
                 ]
+                if then == WORKS and len(tried) == 1:  # the second reply broke the connection
+                    unproven.append((Reply.ERROR, " the second time"))
                 reply = next(filter(_got_through, tried), (unproven or tried or [then])[0])
                 result = judge(other.denied, reply, f"{after} and it", then)
                 if result.verdict is Verdict.PASS and tried[0][0] is not first[0]:
@@ -435,6 +445,8 @@ async def _tool_names(config: Config, token: str) -> tuple[set[str], bool]:
                 request = ListToolsRequest(params=PaginatedRequestParams(cursor=cursor))
                 page = await client.session.send_request(request, ListToolsResult)
                 names |= {tool.name for tool in page.tools}
+                if sum(map(len, names)) > MAX_BYTES:
+                    break
                 cursor = page.next_cursor
                 if cursor is None:
                     return names, True
@@ -636,17 +648,15 @@ async def _call_directly(
         "io.modelcontextprotocol/clientInfo": {"name": "mcp-authz-tester", "version": "0"},
         "io.modelcontextprotocol/clientCapabilities": {},
     }
-    note = " without connecting first"
-    for version, extra in (
-        (LATEST_MODERN_VERSION, {"_meta": modern}),
-        (HANDSHAKE_PROTOCOL_VERSIONS[-1], {}),
-    ):
-        headers = {
-            "Accept": "application/json, text/event-stream",
-            "MCP-Protocol-Version": version,
-        }
+    note, unproven = " without connecting first", None
+    for extra in ({"_meta": modern}, {}):  # {}: as older clients do, for any older version
+        headers = {"Accept": "application/json, text/event-stream"}
         if extra:
-            headers |= {"Mcp-Method": "tools/call", "Mcp-Name": encode_header_value(check.tool)}
+            headers |= {
+                "MCP-Protocol-Version": LATEST_MODERN_VERSION,
+                "Mcp-Method": "tools/call",
+                "Mcp-Name": encode_header_value(check.tool),
+            }
         body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {**call, **extra}}
         try:
             async with (
@@ -661,11 +671,18 @@ async def _call_directly(
                     return reply, why + note
         except Exception as e:  # noqa: BLE001
             return Reply.ERROR, f"{note} ({type(e).__name__})"
-        if check.marker in _text(answer.get("error"), keys=True):
+        error = answer.get("error")
+        if check.marker in _text(error, keys=True):
             return Reply.LEAKED, note
+        if status == 401:  # the server refused the call itself
+            break
+        if isinstance(error, dict) and error.get("code") == HEADER_MISMATCH:
+            # It looked at the call and not at the token. The tool needs headers that only its
+            # listing names.
+            unproven = Reply.ERROR, f"{note} (header mismatch)"
         if "error" not in answer and status < 300 or status >= 500 or status in (408, 429):
             return Reply.ERROR, f"{note} (HTTP {status})"
-    return None
+    return unproven
 
 
 async def _answer(response: httpx2.Response) -> dict[str, Any]:
@@ -674,7 +691,12 @@ async def _answer(response: httpx2.Response) -> dict[str, Any]:
         async for event in httpx2.EventSource(response):
             with contextlib.suppress(ValueError):
                 message = json.loads(event.data)
-                if isinstance(message, dict) and message.keys() & {"result", "error"}:
+                # An error may have no ID. Any other ID is not of this call.
+                if (
+                    isinstance(message, dict)
+                    and message.keys() & {"result", "error"}
+                    and message.get("id") in (1, None)
+                ):
                     return message
         return {}
     try:
@@ -755,14 +777,16 @@ def _failure(error: Exception, status: int, check: Check) -> tuple[Reply, str]:
     # Servers that hide a tool from a caller answer "unknown tool" with INVALID_PARAMS. No other
     # code counts, because the client makes up its own for timeouts, bad JSON and lost connections.
     made_up = isinstance(error, MCPError) and (
-        _FROM_CLIENT.match(error.message) or (status >= 400 and error.message in _FROM_STATUS)
+        _FROM_CLIENT.match(error.message)
+        or (status >= 400 and (error.code, error.message) in _FROM_STATUS)
     )
     if 0 < status < 500 and check.refusal and check.refusal in text and not made_up:
         return Reply.DENIED, ""
     if code == INVALID_PARAMS and 0 < status < 500:
         return Reply.REFUSED, f" with MCP error {code}"
     http = f"HTTP {status}, " if status >= 300 else ""
-    mcp = f" {code}" if code is not None else ""
+    # A server could put a token in a huge one.
+    mcp = f" {code}" if code is not None and abs(code) < 100_000 else ""
     return Reply.ERROR, f" ({http}{type(error).__name__}{mcp})"
 
 
@@ -864,6 +888,8 @@ def _audience_problem(config: Config, allowed: str, denied: str) -> str | None:
         return "the denied token has no aud: use one issued for another service"
     if good.get("iss") != wrong.get("iss"):
         return "the tokens have different issuers, so a refusal may not be about the audience"
+    if "nonce" in wrong_head:  # Microsoft Graph's, whose signature no other service can verify
+        return "only its own service can verify the denied token: use one for another service"
     if _key(head) != _key(wrong_head):
         return "the tokens have different signing keys, so a refusal may be about the key"
     return None

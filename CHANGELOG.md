@@ -8,7 +8,7 @@ Security fixes. Each one below could give a `PASS` that proved nothing, unless i
 
 - **Direct calls.** If a server refuses a token while the tester connects, `audience` and `token` checks now also call the tool without connecting. A server that checks the token only while connecting gets a `FAIL`.
 - **Token values.** A token with quotes, spaces or a `Bearer` prefix stops the run with exit code 2. A JWT with stray characters or a repeated claim is not read as a JWT.
-- **Audience tokens.** Both tokens must have the same key ID and algorithm, and `scope` and `scp` both count. An `exp` or `nbf` written as text is compared too, and an unusable one counts as expired.
+- **Audience tokens.** Both tokens must have the same key ID and algorithm, the denied one must not be for Microsoft Graph, and `scope` and `scp` both count. An `exp` or `nbf` written as text is compared too, and an unusable one counts as expired.
 - **Repeated tries.** When `other_args` or a made-up token is tried a second time, that try must be refused as well.
 - **Refusal text.** Error texts that the MCP client writes itself, such as "Not Found" for an HTTP 404, no longer count as `refusal`.
 - **Markers** are also found in the names of structured content.

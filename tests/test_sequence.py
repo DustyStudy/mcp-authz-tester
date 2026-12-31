@@ -360,7 +360,7 @@ def test_bypass_and_other_args_each_give_a_result_when_the_rule_is_missing():
 def test_other_record_that_is_forbidden_for_its_own_reason_proves_nothing(monkeypatch):
     async def call(_url, _token, check, _header, *, other=None, tried=None):
         if other:
-            tried.append((checks.Reply.FORBIDDEN, ""))
+            tried.extend([(checks.Reply.FORBIDDEN, "")] * 2)
         return checks.WORKS if check.steps else (first, "")
 
     monkeypatch.setattr(checks, "_call", call)

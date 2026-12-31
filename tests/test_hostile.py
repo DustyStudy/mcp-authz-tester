@@ -53,7 +53,8 @@ def serve(answer, paths=None, ids=None, newest=None):
             ids.append(request.get("id"))
         if newest is not None:  # what the newest request holds
             token = dict(scope["headers"]).get(b"authorization", b"").decode()
-            newest.update(authorization=token, params=request.get("params"))
+            names = {name.decode() for name, _ in scope["headers"]}
+            newest.update(authorization=token, params=request.get("params"), names=names)
         reply = answer(request["method"], denied)
         if reply is None:
             reply = {
@@ -496,6 +497,7 @@ def signed(alg="HS256", kid="k1", **claims):
         ((200, {}, b"<html>"), Verdict.INCONCLUSIVE, Verdict.INCONCLUSIVE),
         ((401, {}, b""), Verdict.PASS, Verdict.PASS),
         ((400, JSON, b'{"error": {"code": -32600, "message": "no session"}}'), None, None),
+        ({"error": {"code": -32020, "message": "x"}}, Verdict.INCONCLUSIVE, Verdict.INCONCLUSIVE),
     ],
 )
 def test_server_that_checks_the_token_only_while_connecting(status, reply, audience, token):
@@ -525,7 +527,12 @@ def test_marker_in_an_event_stream_of_a_direct_call_is_found():
     def answer(method, denied):
         if method == "tools/call" and denied:
             body = json.dumps({"jsonrpc": "2.0", "id": 1, **OK}).encode()
-            return (200, {"content-type": "text/event-stream"}, b": hi\n\ndata: " + body + b"\n\n")
+            other = b'data: {"jsonrpc": "2.0", "id": 2, "error": {"code": 1, "message": "x"}}\n\n'
+            return (
+                200,
+                {"content-type": "text/event-stream"},
+                b": hi\n\n" + other + b"data: " + body + b"\n\n",
+            )
         return (401, {}, b"") if denied else None
 
     check = Check("token", "approve", "good", "", "SECRET")
@@ -535,7 +542,15 @@ def test_marker_in_an_event_stream_of_a_direct_call_is_found():
 
 
 @pytest.mark.parametrize(
-    "again", [text("deletion queued"), (500, {}, b""), (401, {}, b""), text("crash", is_error=True)]
+    "again",
+    [
+        text("deletion queued"),
+        (500, {}, b""),
+        (401, {}, b""),
+        text("crash", is_error=True),
+        (200, {**JSON, "content-length": "999"}, b"{"),  # the connection breaks
+        (999, {}, b""),
+    ],
 )
 def test_second_call_with_other_arguments_must_be_refused_too(again):
     seen = []
@@ -593,3 +608,46 @@ def test_refusal_text_that_the_client_wrote_proves_nothing(reply):
 def test_marker_in_the_names_of_structured_content_is_found():
     leak = {"result": {"content": [], "structuredContent": {"SECRET": 1}, "isError": False}}
     assert verdict(denied_call(leak), "cross_user") is Verdict.FAIL
+
+
+def test_direct_call_reaches_a_server_that_knows_only_older_versions():
+    def answer(method, denied):
+        if method != "tools/call":
+            return (401, {}, b"") if denied else None
+        return (400, {}, b"") if "mcp-protocol-version" in current["names"] else OK
+
+    current = {}
+    check = Check("token", "approve", "good", "", "SECRET")
+    with serve(answer, newest=current) as url:
+        reply, _ = asyncio.run(checks._call(url, "bad-token", check))
+    assert reply is checks.Reply.EXPOSED
+
+
+def test_real_not_found_error_counts_as_the_refusal():
+    body = json.dumps({"id": None, "jsonrpc": "2.0", "error": {"code": -32001, "message": "Gone"}})
+    check = Check("cross_user", "approve", "good", "bad", "SECRET", refusal="Not Found")
+    for message, expected in (("Not Found", Verdict.PASS), ("Gone", Verdict.INCONCLUSIVE)):
+        reply = (404, JSON, body.replace("Gone", message).encode())
+        assert run(denied_call(reply), (check,))[0].verdict is expected
+
+
+def test_token_in_an_error_code_is_not_printed():
+    code = int.from_bytes(b"bad-token")
+    check = Check("scope", "approve", "good", "bad", "SECRET")
+    [result] = run(denied_call({"error": {"code": code, "message": "x"}}), (check,))
+    assert result.verdict is Verdict.INCONCLUSIVE and str(code) not in result.detail
+
+
+def test_endless_new_tool_names_stop(monkeypatch):
+    monkeypatch.setattr(checks, "MAX_BYTES", 50_000)
+    asked = []
+
+    def answer(method, _):
+        if method != "tools/list":
+            return None
+        asked.append(method)
+        return tool_list(f"{len(asked)}" + "x" * 20_000, cursor=str(len(asked)))
+
+    with serve(answer) as url:
+        _, complete = asyncio.run(checks._tool_names(Config(url, None, {}), "good-token"))
+    assert not complete and len(asked) == 3

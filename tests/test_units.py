@@ -453,6 +453,14 @@ def test_audience_needs_tokens_from_the_same_key(alg, kid):
     assert "signing keys" in checks._audience_problem(config, good, token("other", alg, kid))
 
 
+def test_microsoft_graph_token_proves_nothing_about_the_audience():
+    good, graph = (
+        jwt.encode({"aud": aud}, "k" * 32, headers=headers)
+        for aud, headers in (("api", {}), ("graph", {"nonce": "n"}))
+    )
+    assert "own service" in checks._audience_problem(Config("", "api", {}), good, graph)
+
+
 def test_altered_hex_token_is_another_token():
     assert checks._altered("0a0").lower() != "0a0"
 
