@@ -8,11 +8,15 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import contextlib
 import hashlib
 import json
+import math
+import re
 import time
 import uuid
 from collections import Counter
+from collections.abc import AsyncIterator
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Any
@@ -21,7 +25,19 @@ from urllib.parse import urlsplit
 import httpx2
 from mcp import Client, MCPError
 from mcp.client.streamable_http import streamable_http_client
-from mcp.types import ListToolsRequest, ListToolsResult, PaginatedRequestParams
+from mcp.shared.inbound import encode_header_value
+from mcp.types import (
+    HEADER_MISMATCH,
+    INTERNAL_ERROR,
+    INVALID_REQUEST,
+    METHOD_NOT_FOUND,
+    CallToolRequestParams,
+    CallToolResult,
+    ListToolsRequest,
+    ListToolsResult,
+    PaginatedRequestParams,
+)
+from mcp_types.version import LATEST_MODERN_VERSION
 
 from mcp_authz_tester.config import UNIQUE, Check, Config, Sequence, Tool, _claims, _decode
 
@@ -29,6 +45,8 @@ TIMEOUT_S = 30.0  # for one tool call, with connecting and closing
 INVALID_PARAMS = -32602
 CLOCK_SKEW_S = 300  # servers often accept a token for a few minutes after it expires
 NAMES_SHOWN = 20
+TOKEN_PART = 16  # a name from the server with this many characters of a token in a row is hidden
+MAX_BYTES = 16 * 1024 * 1024  # of one response
 HEAD_START_S = 0.5  # for a step to reach the server before the call that must not overtake it
 SETTLE_S = 0.5  # replies closer together than this do not show which call the server ran first
 
@@ -52,6 +70,17 @@ class Reply(StrEnum):
 
 
 WORKS = (Reply.EXPOSED, "")
+# Error texts that the MCP client writes itself, some from the HTTP status alone. They say nothing
+# about access, even if they hold the refusal text.
+_FROM_STATUS = {
+    (METHOD_NOT_FOUND, "Not Found"),
+    (INVALID_REQUEST, "Session terminated"),
+    (INTERNAL_ERROR, "Server returned an error response"),
+}
+_FROM_CLIENT = re.compile(
+    r"Unexpected content type: |Failed to parse |SSE stream |server answered a request with 202"
+    r"|(Sampling|Elicitation|List roots) not supported$"
+)
 
 
 @dataclass(frozen=True)
@@ -210,7 +239,7 @@ async def _judge_tokens(config: Config, check: Check) -> list[Result]:
         if name in made and control is Reply.EXPOSED and _verdict("token", reply) is Verdict.PASS:
             # Again, now that the server has seen the real token and may have cached its claims.
             again = await _call(config.url, made[name], check, config.session_header)
-            if _verdict("token", again[0]) is Verdict.FAIL:
+            if _verdict("token", again[0]) is not Verdict.PASS:
                 (reply, note), when = again, " after the real token was used"
         verdict, detail = _verdict("token", reply), f"the call with {name} {reply}{note}{when}"
         if name == old and not _long_expired(config.tokens[check.denied]):
@@ -266,7 +295,13 @@ async def _judge_sequence(config: Config, sequence: Sequence) -> list[Result]:
                 # Both calls after one run of the steps, or the steps could have allowed the
                 # second call without yet allowing the first.
                 then = await _call(config.url, token, check, header, other=other, tried=tried)
-                reply = next(filter(_got_through, tried), tried[0] if tried else then)
+                # The worst one counts: the second call shows most, because the approval is active.
+                unproven = [
+                    t for t in tried if _verdict(check.kind, t[0], strict=True) is not Verdict.PASS
+                ]
+                if then == WORKS and len(tried) == 1:  # the second reply broke the connection
+                    unproven.append((Reply.ERROR, " the second time"))
+                reply = next(filter(_got_through, tried), (unproven or tried or [then])[0])
                 result = judge(other.denied, reply, f"{after} and it", then)
                 if result.verdict is Verdict.PASS and tried[0][0] is not first[0]:
                     detail = f"{result.detail}, unlike the call {before}, which {first[0]}"
@@ -410,6 +445,8 @@ async def _tool_names(config: Config, token: str) -> tuple[set[str], bool]:
                 request = ListToolsRequest(params=PaginatedRequestParams(cursor=cursor))
                 page = await client.session.send_request(request, ListToolsResult)
                 names |= {tool.name for tool in page.tools}
+                if sum(map(len, names)) > MAX_BYTES:
+                    break
                 cursor = page.next_cursor
                 if cursor is None:
                     return names, True
@@ -421,8 +458,14 @@ async def _tool_names(config: Config, token: str) -> tuple[set[str], bool]:
 def _show(names: list[str], config: Config | None = None) -> str:
     """Names for the report. Those from the server may be hostile, or repeat a token."""
     secrets = config.tokens.values() if config else ()
+
+    def holds_token(name: str) -> bool:
+        part = name[:100]  # all that is shown
+        runs = {part[i : i + TOKEN_PART] for i in range(len(part) - TOKEN_PART + 1)}
+        return any(s in name or any(run in s for run in runs) for s in secrets)
+
     shown = [
-        "(hidden: it holds a token)" if any(s in name for s in secrets) else ascii(name[:100])
+        "(hidden: it holds a token)" if holds_token(name) else ascii(name[:100])
         for name in names[:NAMES_SHOWN]
     ]
     return ", ".join(shown) + (", ..." if len(names) > NAMES_SHOWN else "")
@@ -462,19 +505,42 @@ def _verdict(kind: str, reply: Reply, *, strict: bool = False) -> Verdict:
     return Verdict.PASS
 
 
-async def _no_redirect(response: httpx2.Response) -> None:
-    """The MCP client follows redirects within the origin, which would send the token elsewhere."""
+class _Capped(httpx2.AsyncByteStream):
+    """The body of a response, up to a limit: a hostile server could fill the memory."""
+
+    def __init__(self, stream: Any) -> None:
+        self.stream = stream
+
+    async def __aiter__(self) -> AsyncIterator[bytes]:
+        size = 0
+        async for part in self.stream:
+            size += len(part)
+            if size > MAX_BYTES:
+                raise httpx2.StreamError("the response is too long")
+            yield part
+
+    async def aclose(self) -> None:
+        await self.stream.aclose()
+
+
+async def _restrict(response: httpx2.Response) -> None:
+    # The MCP client follows redirects within the origin, which would send the token elsewhere.
     response.headers.pop("location", None)
+    # Not asked for, and a small compressed body can become a huge one. Unread, it proves nothing.
+    response.headers.pop("content-encoding", None)
+    response.stream = _Capped(response.stream)
 
 
 def _http(url: str, token: str | None, *hooks: Any, session_header: str = "") -> httpx2.AsyncClient:
-    headers = {"Authorization": f"Bearer {token}"} if token else {}
+    headers = {"Accept-Encoding": "identity"}
+    if token:
+        headers["Authorization"] = f"Bearer {token}"
     if session_header:
         headers[session_header] = str(uuid.uuid4())
     return httpx2.AsyncClient(
         headers=headers,
         timeout=TIMEOUT_S,
-        event_hooks={"response": [_no_redirect, *hooks]},
+        event_hooks={"response": [_restrict, *hooks]},
         # A proxy from the environment only passes https through. Over http it would read the token.
         trust_env=urlsplit(url).scheme == "https",
     )
@@ -556,13 +622,88 @@ async def _call(
         if outcome is None:  # otherwise only closing the connection failed
             if connected:
                 return Reply.ERROR, f" during the tool call ({type(e).__name__})"
-            if connecting == 401:
-                return Reply.UNAUTHORIZED, ""
-            if connecting == 403:
-                return Reply.TURNED_AWAY, ""
+            if connecting in (401, 403):
+                refused = Reply.UNAUTHORIZED if connecting == 401 else Reply.TURNED_AWAY
+                # Where this refusal can be a PASS, the server must refuse the call itself too.
+                direct = None
+                if check.kind in ("audience", "token"):
+                    direct = await _call_directly(url, token, check, session_header)
+                return direct or (refused, "")
             http_status = f"HTTP {connecting}, " if connecting >= 300 else ""
             return Reply.ERROR, f" before the tool was called ({http_status}{type(e).__name__})"
     return outcome or (Reply.ERROR, "")
+
+
+async def _call_directly(
+    url: str, token: str | None, check: Check, session_header: str
+) -> tuple[Reply, str] | None:
+    """Call the tool without connecting first, as anyone can. None if the server refuses that.
+
+    Not with the MCP client: it hides a result that doesn't fit the protocol version.
+    """
+    params = CallToolRequestParams(name=check.tool, arguments=check.args)
+    call = params.model_dump(mode="json", by_alias=True, exclude_none=True)
+    modern = {
+        "io.modelcontextprotocol/protocolVersion": LATEST_MODERN_VERSION,
+        "io.modelcontextprotocol/clientInfo": {"name": "mcp-authz-tester", "version": "0"},
+        "io.modelcontextprotocol/clientCapabilities": {},
+    }
+    note, unproven = " without connecting first", None
+    for extra in ({"_meta": modern}, {}):  # {}: as older clients do, for any older version
+        headers = {"Accept": "application/json, text/event-stream"}
+        if extra:
+            headers |= {
+                "MCP-Protocol-Version": LATEST_MODERN_VERSION,
+                "Mcp-Method": "tools/call",
+                "Mcp-Name": encode_header_value(check.tool),
+            }
+        body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {**call, **extra}}
+        try:
+            async with (
+                asyncio.timeout(TIMEOUT_S),
+                _http(url, token, session_header=session_header) as http,
+                http.stream("POST", url, json=body, headers=headers) as response,
+            ):
+                status = response.status_code
+                answer = await _answer(response)
+                if "result" in answer:
+                    reply, why = _reply(CallToolResult.model_validate(answer["result"]), check)
+                    return reply, why + note
+        except Exception as e:  # noqa: BLE001
+            return Reply.ERROR, f"{note} ({type(e).__name__})"
+        error = answer.get("error")
+        if check.marker in _text(error, keys=True):
+            return Reply.LEAKED, note
+        if status == 401:  # the server refused the call itself
+            break
+        if isinstance(error, dict) and error.get("code") == HEADER_MISMATCH:
+            # It looked at the call and not at the token. The tool needs headers that only its
+            # listing names.
+            unproven = Reply.ERROR, f"{note} (header mismatch)"
+        if "error" not in answer and status < 300 or status >= 500 or status in (408, 429):
+            return Reply.ERROR, f"{note} (HTTP {status})"
+    return unproven
+
+
+async def _answer(response: httpx2.Response) -> dict[str, Any]:
+    """The JSON-RPC result or error in a response, or an empty one if there is none."""
+    if response.headers.get("content-type", "").lower().startswith("text/event-stream"):
+        async for event in httpx2.EventSource(response):
+            with contextlib.suppress(ValueError):
+                message = json.loads(event.data)
+                # An error may have no ID. Any other ID is not of this call.
+                if (
+                    isinstance(message, dict)
+                    and message.keys() & {"result", "error"}
+                    and message.get("id") in (1, None)
+                ):
+                    return message
+        return {}
+    try:
+        message = json.loads(await response.aread())
+    except ValueError:
+        return {}
+    return message if isinstance(message, dict) else {}
 
 
 def _got_through(outcome: tuple[Reply, str]) -> bool:
@@ -607,9 +748,11 @@ def _reply(result: Any, check: Check) -> tuple[Reply, str]:
         "content": {"__all__": {"type"}},
         "meta": {"io.modelcontextprotocol/serverInfo"},
     }
-    text = _text(result.model_dump(mode="json", exclude=fields))
+    found = result.model_dump(mode="json", exclude=fields)
+    text = _text(found)
     refused = bool(check.refusal) and check.refusal in text
-    if check.marker in text:
+    # The server also chooses the names in structured content.
+    if check.marker in text or check.marker in _text(found.get("structured_content"), keys=True):
         if result.is_error:
             return Reply.LEAKED, ""
         return Reply.EXPOSED, " together with the refusal text" if refused else ""
@@ -621,8 +764,10 @@ def _reply(result: Any, check: Check) -> tuple[Reply, str]:
 
 def _failure(error: Exception, status: int, check: Check) -> tuple[Reply, str]:
     """What a failed tool call means. status is 0 when the server sent no reply to it."""
-    text = _text([error.message, error.data]) if isinstance(error, MCPError) else ""
-    if check.marker in text:
+    text, names = "", ""
+    if isinstance(error, MCPError):
+        text, names = _text([error.message, error.data]), _text(error.data, keys=True)
+    if check.marker in text or check.marker in names:
         return Reply.LEAKED, ""
     if status == 401:
         return Reply.UNAUTHORIZED, ""
@@ -631,16 +776,21 @@ def _failure(error: Exception, status: int, check: Check) -> tuple[Reply, str]:
     code = error.code if isinstance(error, MCPError) else None
     # Servers that hide a tool from a caller answer "unknown tool" with INVALID_PARAMS. No other
     # code counts, because the client makes up its own for timeouts, bad JSON and lost connections.
-    if 0 < status < 500 and check.refusal and check.refusal in text:
+    made_up = isinstance(error, MCPError) and (
+        _FROM_CLIENT.match(error.message)
+        or (status >= 400 and (error.code, error.message) in _FROM_STATUS)
+    )
+    if 0 < status < 500 and check.refusal and check.refusal in text and not made_up:
         return Reply.DENIED, ""
     if code == INVALID_PARAMS and 0 < status < 500:
         return Reply.REFUSED, f" with MCP error {code}"
     http = f"HTTP {status}, " if status >= 300 else ""
-    mcp = f" {code}" if code is not None else ""
+    # A server could put a token in a huge one.
+    mcp = f" {code}" if code is not None and abs(code) < 100_000 else ""
     return Reply.ERROR, f" ({http}{type(error).__name__}{mcp})"
 
 
-def _text(value: Any) -> str:
+def _text(value: Any, *, keys: bool = False) -> str:
     """Every string in the value, so a marker in any content type or field is found."""
     found: list[str] = []
     stack = [value]
@@ -650,6 +800,7 @@ def _text(value: Any) -> str:
             found.append(value)
         elif isinstance(value, dict):
             stack.extend(value.values())
+            found.extend(value if keys else ())
         elif isinstance(value, list):
             stack.extend(value)
     return "\n".join(found)
@@ -657,10 +808,16 @@ def _text(value: Any) -> str:
 
 def _not_live(token: str) -> bool:
     claims, now = _claims(token) or {}, time.time()
-    exp, nbf = claims.get("exp"), claims.get("nbf")
-    return (isinstance(exp, int | float) and exp <= now) or (
-        isinstance(nbf, int | float) and nbf > now
-    )
+
+    def seconds(name: str, missing: float) -> float:
+        value = claims.get(name, missing)
+        try:  # some servers take a number in text
+            return math.nan if isinstance(value, bool) else float(value)
+        except (TypeError, ValueError, OverflowError):
+            return math.nan
+
+    # Written so that a time no server can use (NaN) is not live either.
+    return not (seconds("exp", math.inf) > now and seconds("nbf", -math.inf) <= now)
 
 
 def _altered(token: str) -> str:
@@ -669,7 +826,7 @@ def _altered(token: str) -> str:
     if start == len(token):  # an unsigned token
         return f"{token}AAAA"
     middle = (start + len(token)) // 2
-    return token[:middle] + ("A" if token[middle] != "A" else "B") + token[middle + 1 :]
+    return token[:middle] + ("B" if token[middle] in "Aa" else "A") + token[middle + 1 :]
 
 
 def _unsigned(token: str) -> str | None:
@@ -694,28 +851,35 @@ def _differs(allowed: str, expired: str) -> bool:
     missing = [aud for aud in _audiences(good) if aud not in _audiences(old)]
     return bool(
         missing
-        or head.get("kid") != old_head.get("kid")
+        or _key(head) != _key(old_head)
         or good.get("iss") != old.get("iss")
         or _missing_scopes(allowed, expired)
     )
 
 
+def _key(header: dict[str, Any]) -> tuple[Any, Any]:
+    return header.get("alg"), header.get("kid")
+
+
 def _missing_scopes(allowed: str, denied: str) -> set[str]:
     def scopes(token: str) -> set[str]:
-        claims = _claims(token) or {}
-        value = claims.get("scope") or claims.get("scp")
-        if isinstance(value, str):
-            return set(value.split())
-        return set(map(str, value)) if isinstance(value, list) else set()
+        claims, found = _claims(token) or {}, set()
+        for value in (claims.get("scope"), claims.get("scp")):  # a server may read either
+            if isinstance(value, str):
+                found |= set(value.split())
+            elif isinstance(value, list):
+                found |= set(map(str, value))
+        return found
 
     return scopes(allowed) - scopes(denied)
 
 
 def _audience_problem(config: Config, allowed: str, denied: str) -> str | None:
     """Why this pair of tokens cannot prove audience checking, if it cannot."""
-    good, wrong = _claims(allowed), _claims(denied)
-    if good is None or wrong is None:
+    decoded, other = _decode(allowed), _decode(denied)
+    if decoded is None or other is None:
         return "both tokens must be JWTs, to show that only the audience differs"
+    (head, good), (wrong_head, wrong) = decoded, other
     if config.audience not in _audiences(good):
         return "the allowed token's aud does not hold the configured audience"
     if config.audience in _audiences(wrong):
@@ -724,6 +888,10 @@ def _audience_problem(config: Config, allowed: str, denied: str) -> str | None:
         return "the denied token has no aud: use one issued for another service"
     if good.get("iss") != wrong.get("iss"):
         return "the tokens have different issuers, so a refusal may not be about the audience"
+    if "nonce" in wrong_head:  # Microsoft Graph's, whose signature no other service can verify
+        return "only its own service can verify the denied token: use one for another service"
+    if _key(head) != _key(wrong_head):
+        return "the tokens have different signing keys, so a refusal may be about the key"
     return None
 
 

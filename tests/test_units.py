@@ -1,5 +1,7 @@
 import asyncio
+import base64
 import hashlib
+import json
 from pathlib import Path
 
 import jwt
@@ -166,6 +168,7 @@ def test_line_numbers_fall_back_when_checks_are_an_inline_array(write):
         ({"scope": "", "scp": "r w"}, {"scp": ["r"]}, {"w"}),
         ({"scp": ["r"]}, {"scope": "r x"}, set()),
         ({"scope": 7}, {}, set()),
+        ({"scope": "r", "scp": ["w"]}, {"scope": "r"}, {"w"}),  # a server may read either
     ],
 )
 def test_missing_scopes(allowed, denied, missing):
@@ -387,3 +390,91 @@ def test_empty_deployed_tools_path_is_an_error_and_not_skipped(write, monkeypatc
     monkeypatch.setattr("sys.argv", ["x", str(write(ONE_TOOL)), "--deployed-tools="])
     assert cli.main() == 2
     assert "cannot read" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("value", ['"{}"', "Bearer {}", "'{}'", "{} x", "{}\u00e9", "{}\nx"])
+def test_token_with_stray_characters_is_refused(write, monkeypatch, value):
+    token = jwt.encode({"sub": "x"}, "k" * 32)
+    monkeypatch.setenv("TOKEN_B", value.format(token))
+    with pytest.raises(ConfigError, match="token 'b'.*only the token") as e:
+        load(write(GOOD))
+    assert token not in str(e.value)
+
+
+def test_opaque_tokens_may_hold_other_characters(write, monkeypatch):
+    monkeypatch.setenv("TOKEN_B", "12|a:b+/=~")
+    assert load(write(GOOD)).tokens["b"] == "12|a:b+/=~"
+
+
+def test_damaged_or_ambiguous_jwt_is_not_read():
+    token = jwt.encode({"sub": "x"}, "k" * 32)
+    head, _, signature = token.split(".")
+    twice = base64.urlsafe_b64encode(b'{"sub":"alice","sub":"bob"}').decode().rstrip("=")
+    for bad in (f"{token};", f"*{token}", f"{head}.{twice}.{signature}"):
+        assert checks._claims(bad) is None
+    assert checks._claims(token) == {"sub": "x"}
+
+
+def test_url_is_compared_before_any_token_is_read(write, monkeypatch):
+    monkeypatch.delenv("TOKEN_A")
+    with pytest.raises(ConfigError, match="not the expected one"):
+        load(write(GOOD), "https://other.example.com/mcp")
+
+
+@pytest.mark.parametrize(
+    ("claims", "live"),
+    [
+        ({}, True),
+        ({"exp": 9e9}, True),
+        ({"exp": "9000000000", "nbf": 1}, True),
+        ({"exp": 1}, False),
+        ({"exp": "1"}, False),
+        ({"exp": True}, False),
+        ({"exp": float("nan")}, False),
+        ({"exp": 10**400}, False),
+        ({"exp": [1]}, False),
+        ({"nbf": "9000000000"}, False),
+    ],
+)
+def test_token_times(claims, live):
+    parts = (json.dumps(part).encode() for part in ({"alg": "HS256"}, claims, {}))
+    token = ".".join(base64.urlsafe_b64encode(p).decode().rstrip("=") for p in parts)
+    assert checks._not_live(token) is not live
+
+
+@pytest.mark.parametrize(("alg", "kid"), [("HS512", "1"), ("HS256", "2")])
+def test_audience_needs_tokens_from_the_same_key(alg, kid):
+    def token(aud, alg, kid):
+        return jwt.encode({"aud": aud}, "k" * 64, algorithm=alg, headers={"kid": kid})
+
+    config = Config("", "api", {})
+    good = token("api", "HS256", "1")
+    assert checks._audience_problem(config, good, token("other", "HS256", "1")) is None
+    assert "signing keys" in checks._audience_problem(config, good, token("other", alg, kid))
+
+
+def test_microsoft_graph_token_proves_nothing_about_the_audience():
+    good, graph = (
+        jwt.encode({"aud": aud}, "k" * 32, headers=headers)
+        for aud, headers in (("api", {}), ("graph", {"nonce": "n"}))
+    )
+    assert "own service" in checks._audience_problem(Config("", "api", {}), good, graph)
+
+
+def test_altered_hex_token_is_another_token():
+    assert checks._altered("0a0").lower() != "0a0"
+
+
+def test_made_up_token_is_tried_again_and_must_still_be_refused(monkeypatch):
+    good = jwt.encode({"sub": "x"}, "k" * 32)
+    seen = []
+
+    async def call(_url, token, _check, _header):
+        if token == good:
+            seen.append(token)
+            return Reply.EXPOSED, ""
+        return (Reply.ERROR if token and seen else Reply.UNAUTHORIZED), ""
+
+    monkeypatch.setattr(checks, "_call", call)
+    config = Config("", None, {"a": good}, (Check("token", "t", "a", "", "m"),))
+    assert [r.verdict for r in asyncio.run(checks.run(config))] == [P, I, I]

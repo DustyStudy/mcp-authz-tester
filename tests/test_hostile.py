@@ -2,6 +2,7 @@
 
 import asyncio
 import contextlib
+import gzip
 import json
 import os
 import socket
@@ -17,7 +18,7 @@ import uvicorn
 
 from mcp_authz_tester import checks, cli
 from mcp_authz_tester.checks import Verdict
-from mcp_authz_tester.config import Check, Config, Tool
+from mcp_authz_tester.config import Check, Config, Sequence, Tool
 
 INIT = {
     "protocolVersion": "2025-11-25",
@@ -36,7 +37,7 @@ OK = text("SECRET")
 
 
 @contextlib.contextmanager
-def serve(answer, paths=None, ids=None):
+def serve(answer, paths=None, ids=None, newest=None):
     """answer(method, denied) gives a JSON-RPC result or error, (status, headers, body) or None."""
 
     async def app(scope, receive, send):
@@ -50,6 +51,10 @@ def serve(answer, paths=None, ids=None):
         request = json.loads(body) if scope["method"] == "POST" else {"method": scope["method"]}
         if ids is not None:
             ids.append(request.get("id"))
+        if newest is not None:  # what the newest request holds
+            token = dict(scope["headers"]).get(b"authorization", b"").decode()
+            names = {name.decode() for name, _ in scope["headers"]}
+            newest.update(authorization=token, params=request.get("params"), names=names)
         reply = answer(request["method"], denied)
         if reply is None:
             reply = {
@@ -473,3 +478,176 @@ def test_policy_is_compared_with_the_deployed_tools(deployed, offered, expected,
         [coverage] = asyncio.run(checks.run(config))
     assert coverage.verdict is expected
     assert reason in coverage.detail and "good-token" not in coverage.detail
+
+
+def signed(alg="HS256", kid="k1", **claims):
+    claims = {"iss": "i", "aud": "api", "scope": "s", **claims}
+    return jwt.encode(claims, "k" * 64, algorithm=alg, headers={"kid": kid})
+
+
+@pytest.mark.parametrize("status", [401, 403])
+@pytest.mark.parametrize(
+    ("reply", "audience", "token"),
+    [
+        (OK, Verdict.FAIL, Verdict.FAIL),
+        (text("SECRET", is_error=True), Verdict.FAIL, Verdict.FAIL),
+        ({"error": {"code": 1, "message": "x", "data": {"SECRET": 1}}}, Verdict.FAIL, Verdict.FAIL),
+        (text("done"), Verdict.FAIL, Verdict.INCONCLUSIVE),
+        ((500, {}, b""), Verdict.INCONCLUSIVE, Verdict.INCONCLUSIVE),
+        ((200, {}, b"<html>"), Verdict.INCONCLUSIVE, Verdict.INCONCLUSIVE),
+        ((401, {}, b""), Verdict.PASS, Verdict.PASS),
+        ((400, JSON, b'{"error": {"code": -32600, "message": "no session"}}'), None, None),
+        ({"error": {"code": -32020, "message": "x"}}, Verdict.INCONCLUSIVE, Verdict.INCONCLUSIVE),
+    ],
+)
+def test_server_that_checks_the_token_only_while_connecting(status, reply, audience, token):
+    good, wrong = signed(), signed(aud="billing")
+
+    def answer(method, _):
+        accepted = current["authorization"] == f"Bearer {good}"
+        if method == "tools/call":
+            return OK if accepted else reply
+        return None if accepted or method == "GET" else (status, {}, b"")
+
+    current = {}
+    with serve(answer, newest=current) as url:
+        tokens = {"good": good, "bad": wrong}
+        both = (
+            Check("audience", "approve", "good", "bad", "SECRET"),
+            Check("token", "approve", "good", "", "SECRET"),
+        )
+        first, *others = asyncio.run(checks.run(Config(url, "api", tokens, both)))
+    if status == 403 and audience in (Verdict.PASS, None):
+        audience = Verdict.INCONCLUSIVE  # a 403 never proves an audience check
+    assert first.verdict is (audience or Verdict.PASS)
+    assert {r.verdict for r in others} == {token or Verdict.PASS}
+
+
+def test_marker_in_an_event_stream_of_a_direct_call_is_found():
+    def answer(method, denied):
+        if method == "tools/call" and denied:
+            body = json.dumps({"jsonrpc": "2.0", "id": 1, **OK}).encode()
+            other = b'data: {"jsonrpc": "2.0", "id": 2, "error": {"code": 1, "message": "x"}}\n\n'
+            return (
+                200,
+                {"content-type": "text/event-stream"},
+                b": hi\n\n" + other + b"data: " + body + b"\n\n",
+            )
+        return (401, {}, b"") if denied else None
+
+    check = Check("token", "approve", "good", "", "SECRET")
+    with serve(answer) as url:
+        reply, note = asyncio.run(checks._call(url, "bad-token", check))
+    assert reply is checks.Reply.EXPOSED and "without connecting" in note
+
+
+@pytest.mark.parametrize(
+    "again",
+    [
+        text("deletion queued"),
+        (500, {}, b""),
+        (401, {}, b""),
+        text("crash", is_error=True),
+        (200, {**JSON, "content-length": "999"}, b"{"),  # the connection breaks
+        (999, {}, b""),
+    ],
+)
+def test_second_call_with_other_arguments_must_be_refused_too(again):
+    seen = []
+
+    def answer(method, _):
+        if method != "tools/call":
+            return None
+        call = current["params"]
+        seen.append((call["name"], call["arguments"].get("item")))
+        if call["name"] == "prepare":
+            return text("Prepared")
+        if call["arguments"]["item"] == "x":
+            return OK if ("prepare", None) in seen else text("not now", is_error=True)
+        return again if seen.count(("act", "y")) == 2 else text("not now", is_error=True)
+
+    step = Check("step", "prepare", "good", "", "Prepared")
+    act = Check("sequence", "act", "good", "", "SECRET", {"item": "x"}, 1, "not now", (step,))
+    current = {}
+    with serve(answer, newest=current) as url:
+        rules = (Sequence("only_after", act, other_args={"item": "y"}),)
+        config = Config(url, None, {"good": "good-token"}, sequences=rules)
+        rule, other = asyncio.run(checks.run(config))
+    assert (rule.verdict, other.verdict) == (Verdict.PASS, Verdict.INCONCLUSIVE)
+
+
+@pytest.mark.parametrize("compressed", [True, False])
+def test_huge_response_is_not_read(compressed, monkeypatch):
+    monkeypatch.setattr(checks, "MAX_BYTES", 100_000)
+    body = json.dumps({"jsonrpc": "2.0", "id": 1, **text("x" * 1_000_000)}).encode()
+    headers = JSON
+    if compressed:
+        body, headers = gzip.compress(body), {**JSON, "content-encoding": "gzip"}
+    check = Check("scope", "approve", "good", "bad", "SECRET")
+    with serve(denied_call((200, headers, body))) as url:
+        reply, _ = asyncio.run(checks._call(url, "bad-token", check))
+    assert reply is checks.Reply.ERROR
+
+
+def test_token_split_over_tool_names_is_not_printed():
+    good = signed()
+    names = tool_list(good[:60], good[60:], "export_notes")
+    tokens = {"good": good, "bad": "bad-token"}
+    [coverage] = run(
+        lambda method, _: names if method == "tools/list" else None, (), (LISTED,), tokens
+    )
+    assert coverage.detail.count("holds a token") == 2 and "'export_notes'" in coverage.detail
+
+
+@pytest.mark.parametrize("reply", [(404, {}, b""), (200, {"content-type": "Not Found"}, b"")])
+def test_refusal_text_that_the_client_wrote_proves_nothing(reply):
+    check = Check("cross_user", "approve", "good", "bad", "SECRET", refusal="Not Found")
+    assert run(denied_call(reply), (check,))[0].verdict is Verdict.INCONCLUSIVE
+
+
+def test_marker_in_the_names_of_structured_content_is_found():
+    leak = {"result": {"content": [], "structuredContent": {"SECRET": 1}, "isError": False}}
+    assert verdict(denied_call(leak), "cross_user") is Verdict.FAIL
+
+
+def test_direct_call_reaches_a_server_that_knows_only_older_versions():
+    def answer(method, denied):
+        if method != "tools/call":
+            return (401, {}, b"") if denied else None
+        return (400, {}, b"") if "mcp-protocol-version" in current["names"] else OK
+
+    current = {}
+    check = Check("token", "approve", "good", "", "SECRET")
+    with serve(answer, newest=current) as url:
+        reply, _ = asyncio.run(checks._call(url, "bad-token", check))
+    assert reply is checks.Reply.EXPOSED
+
+
+def test_real_not_found_error_counts_as_the_refusal():
+    body = json.dumps({"id": None, "jsonrpc": "2.0", "error": {"code": -32001, "message": "Gone"}})
+    check = Check("cross_user", "approve", "good", "bad", "SECRET", refusal="Not Found")
+    for message, expected in (("Not Found", Verdict.PASS), ("Gone", Verdict.INCONCLUSIVE)):
+        reply = (404, JSON, body.replace("Gone", message).encode())
+        assert run(denied_call(reply), (check,))[0].verdict is expected
+
+
+def test_token_in_an_error_code_is_not_printed():
+    code = int.from_bytes(b"bad-token")
+    check = Check("scope", "approve", "good", "bad", "SECRET")
+    [result] = run(denied_call({"error": {"code": code, "message": "x"}}), (check,))
+    assert result.verdict is Verdict.INCONCLUSIVE and str(code) not in result.detail
+
+
+def test_endless_new_tool_names_stop(monkeypatch):
+    monkeypatch.setattr(checks, "MAX_BYTES", 50_000)
+    asked = []
+
+    def answer(method, _):
+        if method != "tools/list":
+            return None
+        asked.append(method)
+        return tool_list(f"{len(asked)}" + "x" * 20_000, cursor=str(len(asked)))
+
+    with serve(answer) as url:
+        _, complete = asyncio.run(checks._tool_names(Config(url, None, {}), "good-token"))
+    assert not complete and len(asked) == 3
