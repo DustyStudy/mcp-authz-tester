@@ -1,6 +1,7 @@
 """Servers that let a denied call through in a way that one plain try doesn't show."""
 
 import asyncio
+import functools
 import html
 import json
 import socket
@@ -522,6 +523,49 @@ def test_rate_limit_on_an_odd_form_of_a_token_proves_nothing():
         results = asyncio.run(checks.run(Config(url, None, {"good": signed()}, (check,))))
     verdicts = {r.check.denied: r.verdict for r in results}
     assert verdicts["an unsigned token (alg none)"] is Verdict.INCONCLUSIVE
+
+
+@pytest.mark.parametrize(("kind", "denied"), [("token", ""), ("audience", "bad")])
+@pytest.mark.parametrize("status", [429, 503])
+@pytest.mark.parametrize("full", [0, 1, 2])
+def test_a_full_server_proves_nothing_whatever_it_says_next(kind, denied, status, full):
+    """One form of the direct call meets the limit, and the others get another error."""
+    newest = {}
+
+    def answer(method, _):
+        if method != "tools/call" or bearer(newest) == good:
+            return OK if method == "tools/call" else None
+        if "mcp-session-id" in newest["names"]:
+            return UNAUTHORIZED
+        older = 2 if "mcp-protocol-version" in newest["names"] else 1
+        form = 0 if "_meta" in newest["params"] else older
+        return (status, {}, b"") if form == full else NO_SESSION
+
+    good = signed(sub="a")
+    tokens = {"good": good, "bad": signed(sub="a", aud="billing")}
+    check = Check(kind, "approve", "good", denied, "SECRET")
+    with serve(answer, newest=newest) as url:
+        results = asyncio.run(checks.run(Config(url, "api", tokens, (check,))))
+    assert {r.verdict for r in results} == {Verdict.INCONCLUSIVE}
+
+
+@pytest.mark.parametrize(("open_to_all", "expected"), [(False, Verdict.PASS), (True, Verdict.FAIL)])
+def test_a_connection_that_the_server_closed_loses_no_call(monkeypatch, open_to_all, expected):
+    """The server closes every connection after its answer, and doesn't say so."""
+    closing = functools.partial(uvicorn.Config, timeout_keep_alive=0)
+    monkeypatch.setattr(uvicorn, "Config", closing)
+    newest = {}
+
+    def answer(method, _):
+        if method != "tools/call":
+            return None
+        direct = open_to_all and "mcp-protocol-version" not in newest["names"]
+        return OK if direct or verified(bearer(newest)) else UNAUTHORIZED
+
+    check = Check("token", "approve", "good", "", "SECRET")
+    with serve(answer, newest=newest) as url:
+        results = asyncio.run(checks.run(Config(url, None, {"good": signed()}, (check,))))
+    assert {r.verdict for r in results} == {expected}
 
 
 def test_two_users_never_share_a_connection_or_a_cookie():

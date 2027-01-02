@@ -621,7 +621,21 @@ class _Connections:
         if self.owner is None or user != self.user:
             await self.aclose()  # a server may allow only a few at a time
             self.user, self.owner = user, self.open()
-        return await self.owner.send(request, auth=None, stream=True, follow_redirects=False)
+        opened = False
+
+        async def trace(event: str, _: Any) -> None:
+            nonlocal opened
+            opened |= event.startswith("connection.connect")
+
+        request.extensions["trace"] = trace
+        while True:
+            try:
+                return await self.owner.send(
+                    request, auth=None, stream=True, follow_redirects=False
+                )
+            except (httpx2.RemoteProtocolError, httpx2.ReadError, httpx2.WriteError):
+                if opened:  # otherwise the server had closed a connection of an earlier call
+                    raise
 
     def open(self) -> httpx2.AsyncClient:
         return httpx2.AsyncClient(
@@ -786,7 +800,9 @@ async def _call(
 
 
 def _limited(outcome: tuple[Reply, str]) -> bool:
-    return outcome[0] is Reply.ERROR and "HTTP 429" in outcome[1]
+    """Did the server turn the call away for its load? Then it never looked at the token."""
+    reply, why = outcome
+    return reply is Reply.ERROR and ("HTTP 429" in why or "HTTP 503" in why)
 
 
 def _outweighs(outcome: tuple[Reply, str], kind: str) -> bool:
@@ -820,11 +836,16 @@ async def _call_directly(
         """Remember the answer that proves least, of those that are not a 401.
 
         A refusal by the tool is a good one for a bad token, so an error outweighs it. But for an
-        audience it shows that the token was accepted.
+        audience it shows that the token was accepted. A full server outweighs both.
         """
         nonlocal unproven
-        if unproven is None or (unproven[0] is Reply.ERROR) != (check.kind == "token"):
-            unproven = reply, f"{note}{why}" if reply is Reply.ERROR else f"{why}{note}"
+        new = reply, f"{note}{why}" if reply is Reply.ERROR else f"{why}{note}"
+        if (
+            unproven is None
+            or _limited(new)
+            or (not _limited(unproven) and (unproven[0] is Reply.ERROR) != (check.kind == "token"))
+        ):
+            unproven = new
 
     async with _http(url, token, session_header=session_header) as http:
         # As older clients do: without a version, or with one, which some servers demand.
