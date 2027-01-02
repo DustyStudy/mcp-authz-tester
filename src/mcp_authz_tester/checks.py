@@ -9,6 +9,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
+import functools
 import hashlib
 import json
 import math
@@ -37,7 +38,11 @@ from mcp.types import (
     ListToolsResult,
     PaginatedRequestParams,
 )
-from mcp_types.version import LATEST_MODERN_VERSION
+from mcp_types.version import (
+    LATEST_HANDSHAKE_VERSION,
+    LATEST_MODERN_VERSION,
+    MODERN_PROTOCOL_VERSIONS,
+)
 
 from mcp_authz_tester.config import UNIQUE, Check, Config, Sequence, Tool, _claims, _decode
 
@@ -70,6 +75,8 @@ class Reply(StrEnum):
 
 
 WORKS = (Reply.EXPOSED, "")
+# The server ran the call, or the tool itself turned it down.
+_RAN = (Reply.EXPOSED, Reply.LEAKED, Reply.EMPTY, Reply.REFUSED)
 # Error texts that the MCP client writes itself, some from the HTTP status alone. They say nothing
 # about access, even if they hold the refusal text.
 _FROM_STATUS = {
@@ -146,13 +153,37 @@ async def _judge(config: Config, check: Check) -> tuple[Verdict, str]:
         return Verdict.INCONCLUSIVE, (
             f"{outcome}, but maybe for its scopes: it needs every scope the allowed token has"
         )
+    if check.kind == "audience" and _type(allowed) != _type(denied):
+        return Verdict.INCONCLUSIVE, f"{outcome}, but maybe for its type: the headers differ in typ"
     control, note, effect = await _try(config, allowed, check)
     worked = f"the call with the allowed token {check.allowed!r} {control}{note}"
     if control is not Reply.EXPOSED or note:
         return Verdict.INCONCLUSIVE, worked
     if effect and effect.shown is not True:
         return Verdict.INCONCLUSIVE, f"{worked}, but {effect.detail}"
-    return verdict, outcome
+    late, seen = await _retry(config, denied, check)
+    return (
+        (late, f"the call with the denied token {check.denied!r} {seen}")
+        if late
+        else (
+            verdict,
+            outcome,
+        )
+    )
+
+
+async def _retry(config: Config, token: str, check: Check) -> tuple[Verdict | None, str]:
+    """Make a refused call again after the allowed one, whose user or result may now be cached.
+
+    Gives a verdict only if that changes what the refusal proved.
+    """
+    call = _fill(check, uuid.uuid4().hex) if check.effect else check
+    reply, note = await _call(config.url, token, call, config.session_header)
+    verdict = _verdict(check.kind, reply, strict=bool(check.refusal))
+    # After a one-time action, the tool may give another reason. Only a 401 rejects an audience.
+    if verdict is Verdict.FAIL or (check.kind == "audience" and verdict is not Verdict.PASS):
+        return verdict, f"{reply}{note} after the allowed call"
+    return None, ""
 
 
 @dataclass(frozen=True)
@@ -221,26 +252,43 @@ def _fill(check: Check, unique: str) -> Check:
 async def _judge_tokens(config: Config, check: Check) -> list[Result]:
     """Tokens no server may accept. They carry the claims of a token that works, or none."""
     allowed = config.tokens[check.allowed]
-    made = {"an altered token": _altered(allowed)}
-    if unsigned := _unsigned(allowed):
-        made["an unsigned token (alg none)"] = unsigned
-    old = f"the expired token {check.denied!r}" if check.denied else None
-    calls: dict[str, str | None] = {"no token": None, **made}
-    if old:
-        calls[old] = config.tokens[check.denied]
-    replies = {
-        name: await _call(config.url, bad, check, config.session_header)
-        for name, bad in calls.items()
+    calls: dict[str, list[str | None]] = {
+        "no token": [None],
+        "an altered token": [_altered(allowed)],
     }
+    if unsigned := _unsigned(allowed):
+        calls["an unsigned token (alg none)"] = [*unsigned]
+    old = f"the expired token {check.denied!r}" if check.denied else None
+    if old:
+        calls[old] = [config.tokens[check.denied]]
+
+    async def attempt(name: str) -> tuple[Reply, str]:
+        """What became of the token, or of the form of it that got furthest."""
+        first, *more = calls[name]
+        reply = await _call(config.url, first, check, config.session_header)
+        for form in more:
+            if _verdict("token", reply[0]) is not Verdict.PASS:
+                break
+            other = await _call(config.url, form, check, config.session_header)
+            if other[0] in (Reply.EXPOSED, Reply.LEAKED, Reply.EMPTY):
+                reply = other
+        return reply
+
+    # At the same time: none of them should change anything, and the real token comes after them.
+    replies = dict(zip(calls, await asyncio.gather(*map(attempt, calls)), strict=True))
     control, control_note = await _call(config.url, allowed, check, config.session_header)
+    retried = [
+        name
+        for name, (reply, _) in replies.items()
+        if control is Reply.EXPOSED and _verdict("token", reply) is Verdict.PASS
+    ]
+    # Again, now that the server has seen the real token and may have cached its claims or user.
+    again = dict(zip(retried, await asyncio.gather(*map(attempt, retried)), strict=True))
     results = []
     for name, (reply, note) in replies.items():
         when = ""
-        if name in made and control is Reply.EXPOSED and _verdict("token", reply) is Verdict.PASS:
-            # Again, now that the server has seen the real token and may have cached its claims.
-            again = await _call(config.url, made[name], check, config.session_header)
-            if _verdict("token", again[0]) is not Verdict.PASS:
-                (reply, note), when = again, " after the real token was used"
+        if name in again and _verdict("token", again[name][0]) is not Verdict.PASS:
+            (reply, note), when = again[name], " after the real token was used"
         verdict, detail = _verdict("token", reply), f"the call with {name} {reply}{note}{when}"
         if name == old and not _long_expired(config.tokens[check.denied]):
             verdict = Verdict.INCONCLUSIVE
@@ -254,7 +302,10 @@ async def _judge_tokens(config: Config, check: Check) -> list[Result]:
             and _differs(allowed, config.tokens[check.denied])
         ):
             verdict = Verdict.INCONCLUSIVE
-            detail += ", but its key, issuer, audience or scopes differ from the allowed token's"
+            detail += (
+                ", but it differs from the allowed token in more than its age: its key, type, "
+            )
+            detail += "issuer, user, audience or scopes"
         results.append(Result(replace(check, denied=name), verdict, detail))
     return results
 
@@ -378,6 +429,12 @@ async def _judge_tool(config: Config, tool: Tool) -> list[Result]:
                 detail += ", but its token has expired or is not valid yet"
         results.append(Result(check, verdict, detail))
     if worked and not unseen:
+        for i, role in enumerate(refused):  # again, now that an allowed call may be cached
+            if results[i].verdict is Verdict.PASS:
+                late, seen = await _retry(config, config.tokens[role], results[i].check)
+                if late:
+                    detail = f"{role!r} is not allowed, and the call {seen}"
+                    results[i] = replace(results[i], verdict=late, detail=detail)
         return results
     # One unseen effect is enough: the reader may not see a denied user's changes either.
     problem = "the effect of an allowed call was not seen" if unseen else "no allowed call worked"
@@ -397,7 +454,7 @@ async def _judge_coverage(config: Config) -> Result:
     for role in config.roles:
         names, complete = await _tool_names(config, config.tokens[role])
         offered |= names
-        if not complete:
+        if not complete or _not_live(config.tokens[role]):  # it may get the list for anyone
             failed.append(role)
     listed = {tool.name for tool in config.tools}
     deployed = config.deployed or frozenset()
@@ -405,7 +462,9 @@ async def _judge_coverage(config: Config) -> Result:
         names = _show(extra, config)
         return Result(check, Verdict.FAIL, f"the policy does not list {len(extra)}: {names}")
     if failed:
-        return Result(check, Verdict.INCONCLUSIVE, f"no full list of tools for {_show(failed)}")
+        return Result(
+            check, Verdict.INCONCLUSIVE, f"no full list, or an expired token, for {_show(failed)}"
+        )
     if config.deployed and (unknown := sorted(offered - deployed)):
         detail = f"the list of deployed tools lacks some that the server offers: {_show(unknown)}"
         return Result(check, Verdict.INCONCLUSIVE, detail)
@@ -445,7 +504,7 @@ async def _tool_names(config: Config, token: str) -> tuple[set[str], bool]:
                 request = ListToolsRequest(params=PaginatedRequestParams(cursor=cursor))
                 page = await client.session.send_request(request, ListToolsResult)
                 names |= {tool.name for tool in page.tools}
-                if sum(map(len, names)) > MAX_BYTES:
+                if sum(map(len, names)) + sum(len(c) for c in seen if c) > MAX_BYTES:
                     break
                 cursor = page.next_cursor
                 if cursor is None:
@@ -456,7 +515,10 @@ async def _tool_names(config: Config, token: str) -> tuple[set[str], bool]:
 
 
 def _show(names: list[str], config: Config | None = None) -> str:
-    """Names for the report. Those from the server may be hostile, or repeat a token."""
+    """Names for the report. Those from the server may be hostile, or repeat a token.
+
+    Without brackets, because CI systems run "##[command]" and "##vso[command]" anywhere in a line.
+    """
     secrets = config.tokens.values() if config else ()
 
     def holds_token(name: str) -> bool:
@@ -464,8 +526,11 @@ def _show(names: list[str], config: Config | None = None) -> str:
         runs = {part[i : i + TOKEN_PART] for i in range(len(part) - TOKEN_PART + 1)}
         return any(s in name or any(run in s for run in runs) for s in secrets)
 
+    def plain(name: str) -> str:
+        return ascii(name).replace("[", r"\x5b").replace("]", r"\x5d")
+
     shown = [
-        "(hidden: it holds a token)" if holds_token(name) else ascii(name[:100])
+        "(hidden: it holds a token)" if holds_token(name) else plain(name[:100])
         for name in names[:NAMES_SHOWN]
     ]
     return ", ".join(shown) + (", ..." if len(names) > NAMES_SHOWN else "")
@@ -556,16 +621,19 @@ async def _call(
     sessions: list[str] | None = None,
     other: Check | None = None,
     tried: list[tuple[Reply, str]] | None = None,
+    legacy: bool = False,
 ) -> tuple[Reply, str]:
     """What the server did with one tool call, after its steps. The note never holds response text.
 
     Early: make the call while the last step is still waiting for its reply. Sessions receives any
     session ID that the server gives out. Other: a call to make between the steps and the call,
-    and again after it. Tried receives what became of it each time.
+    and again after it. Tried receives what became of it each time. Legacy: connect as a client
+    that knows only the older protocol versions.
     """
     connecting = 0  # HTTP status of the newest reply before any tool call
     called: dict[str, int] = {}  # HTTP status of the newest reply to a call of each tool
-    connected = False
+    bodies: dict[str, bytes] = {}  # of an HTTP error in reply to a call of each tool
+    connected, version = False, ""
     outcome: tuple[Reply, str] | None = None
 
     async def record(response: httpx2.Response) -> None:
@@ -577,16 +645,21 @@ async def _call(
         request = json.loads(response.request.content)
         if request.get("method") == "tools/call":
             called[request["params"]["name"]] = response.status_code
+            if response.status_code >= 400:  # the MCP client may drop what it says
+                bodies[request["params"]["name"]] = await response.aread()
         else:
             connecting = response.status_code
 
     async def one(client: Client, call: Check) -> tuple[Reply, str]:
         called.pop(call.tool, None)
+        bodies.pop(call.tool, None)
         try:
             reply, note = _reply(await client.call_tool(call.tool, call.args), call)
         except Exception as e:  # noqa: BLE001 - any failure is an outcome to classify
             reply, note = _failure(e, called.get(call.tool, 0), call)
         status = called.get(call.tool, 0)
+        if reply not in (Reply.EXPOSED, Reply.LEAKED) and _leaks(bodies.get(call.tool), call):
+            return Reply.LEAKED, ""
         if 300 <= status < 400 and reply not in (Reply.EXPOSED, Reply.LEAKED):
             return Reply.ERROR, f" (HTTP {status}, a redirect)"  # it says nothing about access
         return reply, note
@@ -601,9 +674,10 @@ async def _call(
                 read_timeout_seconds=TIMEOUT_S,
                 # Validation lists the tools after the call. A refused list would hide the result.
                 validate_tool_results=False,
+                mode="legacy" if legacy else "auto",
             ) as client,
         ):
-            connected = True
+            connected, version = True, client.protocol_version
             for step in check.steps[:-1] if early else check.steps:
                 if problem := _step_problem(step, *await one(client, step)):
                     outcome = Reply.ERROR, problem
@@ -626,12 +700,23 @@ async def _call(
                 refused = Reply.UNAUTHORIZED if connecting == 401 else Reply.TURNED_AWAY
                 # Where this refusal can be a PASS, the server must refuse the call itself too.
                 direct = None
-                if check.kind in ("audience", "token"):
+                if check.kind in ("audience", "token") and not legacy:
                     direct = await _call_directly(url, token, check, session_header)
                 return direct or (refused, "")
             http_status = f"HTTP {connecting}, " if connecting >= 300 else ""
             return Reply.ERROR, f" before the tool was called ({http_status}{type(e).__name__})"
-    return outcome or (Reply.ERROR, "")
+    outcome = outcome or (Reply.ERROR, "")
+    refused = outcome[0] in (Reply.UNAUTHORIZED, Reply.FORBIDDEN)
+    if refused and check.kind in ("audience", "token") and not legacy:
+        # Anyone can choose an older protocol version, which may have its own way to the tool.
+        direct = await _call_directly(url, token, check, session_header)
+        if direct and direct[0] in _RAN:
+            return direct
+        if version in MODERN_PROTOCOL_VERSIONS:
+            reply, note = await _call(url, token, check, session_header, legacy=True)
+            if reply in _RAN:
+                return reply, f"{note} over an older protocol version"
+    return outcome
 
 
 async def _call_directly(
@@ -649,8 +734,11 @@ async def _call_directly(
         "io.modelcontextprotocol/clientCapabilities": {},
     }
     note, unproven = " without connecting first", None
-    for extra in ({"_meta": modern}, {}):  # {}: as older clients do, for any older version
+    # As older clients do: without a version, or with one, which some servers demand.
+    for extra, older in (({"_meta": modern}, ""), ({}, ""), ({}, LATEST_HANDSHAKE_VERSION)):
         headers = {"Accept": "application/json, text/event-stream"}
+        if older:
+            headers["MCP-Protocol-Version"] = older
         if extra:
             headers |= {
                 "MCP-Protocol-Version": LATEST_MODERN_VERSION,
@@ -665,6 +753,8 @@ async def _call_directly(
                 http.stream("POST", url, json=body, headers=headers) as response,
             ):
                 status = response.status_code
+                if status >= 400 and _leaks(await response.aread(), check):
+                    return Reply.LEAKED, note
                 answer = await _answer(response)
                 if "result" in answer:
                     reply, why = _reply(CallToolResult.model_validate(answer["result"]), check)
@@ -672,33 +762,39 @@ async def _call_directly(
         except Exception as e:  # noqa: BLE001
             return Reply.ERROR, f"{note} ({type(e).__name__})"
         error = answer.get("error")
-        if check.marker in _text(error, keys=True):
+        if _holds(check.marker, error, keys=True):
             return Reply.LEAKED, note
-        if status == 401:  # the server refused the call itself
-            break
-        if isinstance(error, dict) and error.get("code") == HEADER_MISMATCH:
+        if status == 401:  # the server refused this form of the call, but maybe not the next one
+            continue
+        code = error.get("code") if isinstance(error, dict) else None
+        if code == HEADER_MISMATCH:
             # It looked at the call and not at the token. The tool needs headers that only its
             # listing names.
             unproven = Reply.ERROR, f"{note} (header mismatch)"
-        if "error" not in answer and status < 300 or status >= 500 or status in (408, 429):
+        elif status == 403 and check.kind == "audience":  # it may have accepted the token
+            unproven = Reply.FORBIDDEN, note
+        elif status < 300 and "error" in answer:  # as in _failure
+            unproven = (Reply.REFUSED if code == INVALID_PARAMS else Reply.ERROR), note
+        elif status < 400 or status >= 500 or status in (408, 429):
             return Reply.ERROR, f"{note} (HTTP {status})"
     return unproven
 
 
 async def _answer(response: httpx2.Response) -> dict[str, Any]:
     """The JSON-RPC result or error in a response, or an empty one if there is none."""
-    if response.headers.get("content-type", "").lower().startswith("text/event-stream"):
+    content_type = response.headers.get("content-type", "").lower()
+    if response.status_code < 400 and content_type.startswith("text/event-stream"):
+        without_id: dict[str, Any] = {}
         async for event in httpx2.EventSource(response):
             with contextlib.suppress(ValueError):
                 message = json.loads(event.data)
                 # An error may have no ID. Any other ID is not of this call.
-                if (
-                    isinstance(message, dict)
-                    and message.keys() & {"result", "error"}
-                    and message.get("id") in (1, None)
-                ):
-                    return message
-        return {}
+                if isinstance(message, dict) and message.keys() & {"result", "error"}:
+                    if message.get("id") == 1:
+                        return message
+                    if message.get("id") is None:  # the answer may still follow
+                        without_id = message
+        return without_id
     try:
         message = json.loads(await response.aread())
     except ValueError:
@@ -749,10 +845,11 @@ def _reply(result: Any, check: Check) -> tuple[Reply, str]:
         "meta": {"io.modelcontextprotocol/serverInfo"},
     }
     found = result.model_dump(mode="json", exclude=fields)
-    text = _text(found)
-    refused = bool(check.refusal) and check.refusal in text
+    refused = bool(check.refusal) and check.refusal in _text(found)
     # The server also chooses the names in structured content.
-    if check.marker in text or check.marker in _text(found.get("structured_content"), keys=True):
+    if _holds(check.marker, found) or _holds(
+        check.marker, found.get("structured_content"), keys=True
+    ):
         if result.is_error:
             return Reply.LEAKED, ""
         return Reply.EXPOSED, " together with the refusal text" if refused else ""
@@ -764,11 +861,11 @@ def _reply(result: Any, check: Check) -> tuple[Reply, str]:
 
 def _failure(error: Exception, status: int, check: Check) -> tuple[Reply, str]:
     """What a failed tool call means. status is 0 when the server sent no reply to it."""
-    text, names = "", ""
+    text = ""
     if isinstance(error, MCPError):
-        text, names = _text([error.message, error.data]), _text(error.data, keys=True)
-    if check.marker in text or check.marker in names:
-        return Reply.LEAKED, ""
+        text = _text([error.message, error.data])
+        if _holds(check.marker, error.message) or _holds(check.marker, error.data, keys=True):
+            return Reply.LEAKED, ""
     if status == 401:
         return Reply.UNAUTHORIZED, ""
     if status == 403:
@@ -790,8 +887,42 @@ def _failure(error: Exception, status: int, check: Check) -> tuple[Reply, str]:
     return Reply.ERROR, f" ({http}{type(error).__name__}{mcp})"
 
 
-def _text(value: Any, *, keys: bool = False) -> str:
-    """Every string in the value, so a marker in any content type or field is found."""
+def _leaks(body: bytes | None, check: Check) -> bool:
+    """Does the body of an HTTP error hold the marker?"""
+    if not body:
+        return False
+    text: Any = body.decode("utf-8", "replace")
+    with contextlib.suppress(ValueError, RecursionError):
+        text = json.loads(text)
+    # Not the names that JSON-RPC itself uses. Names in an error's data are found by others.
+    return _holds(check.marker, text, keys=not (isinstance(text, dict) and "jsonrpc" in text))
+
+
+def _holds(marker: str, value: Any, *, keys: bool = False) -> bool:
+    """Is the marker in the value, also as a number or escaped as in JSON?"""
+    text = _text(value, keys=keys, number=marker)
+    return marker in text or ("\\" in text and bool(_escaped(marker).search(text)))
+
+
+@functools.lru_cache
+def _escaped(marker: str) -> re.Pattern[str]:
+    """The marker in JSON inside a string, where any character may be written as \\uXXXX."""
+    parts = []
+    for char in marker:
+        code = char.encode("utf-16-be").hex()
+        units = "".join(rf"\\u(?i:{code[i : i + 4]})" for i in range(0, len(code), 4))
+        forms = [units, re.escape(char)]
+        if char in '"\\/':
+            forms.insert(0, re.escape(f"\\{char}"))
+        parts.append(f"(?:{'|'.join(forms)})")
+    return re.compile("".join(parts))
+
+
+def _text(value: Any, *, keys: bool = False, number: str = "") -> str:
+    """Every string in the value, so a marker in any content type or field is found.
+
+    Number: include this one too. Only a whole number counts, not digits in a longer one.
+    """
     found: list[str] = []
     stack = [value]
     while stack:
@@ -803,7 +934,18 @@ def _text(value: Any, *, keys: bool = False) -> str:
             found.extend(value if keys else ())
         elif isinstance(value, list):
             stack.extend(value)
+        elif number and type(value) in (int, float) and _same(value, number):
+            found.append(number)
     return "\n".join(found)
+
+
+def _same(value: float, number: str) -> bool:
+    if isinstance(value, int):
+        return abs(value) < 10**300 and str(value) == number  # Python refuses to print huge ones
+    try:
+        return float(number) == value
+    except ValueError:
+        return False
 
 
 def _not_live(token: str) -> bool:
@@ -821,23 +963,30 @@ def _not_live(token: str) -> bool:
 
 
 def _altered(token: str) -> str:
-    """The token with one character changed: in the signature, if it is a JWT."""
-    start = token.rfind(".") + 1 if _claims(token) is not None else 0
+    """The token with one character changed: in the last part, which is a JWT's signature."""
+    start = token.rfind(".") + 1
     if start == len(token):  # an unsigned token
         return f"{token}AAAA"
     middle = (start + len(token)) // 2
     return token[:middle] + ("B" if token[middle] in "Aa" else "A") + token[middle + 1 :]
 
 
-def _unsigned(token: str) -> str | None:
-    """The same token with the algorithm "none" and no signature, or None if it is not a JWT."""
+def _unsigned(token: str) -> list[str]:
+    """The same token with the algorithm "none", or nothing if it is not a JWT.
+
+    Some servers block only that spelling, or only an empty signature.
+    """
     decoded = _decode(token)
     if decoded is None:
-        return None
-    # The rest of the header stays, or the server could refuse the token for a missing key ID.
-    header = json.dumps({**decoded[0], "alg": "none"}, separators=(",", ":")).encode()
-    encoded = base64.urlsafe_b64encode(header).rstrip(b"=").decode()
-    return f"{encoded}.{token.split('.')[1]}."
+        return []
+    _, claims, signature = token.split(".")
+    forms = []
+    for alg in ("none", "nOnE"):
+        # The rest of the header stays, or the server could refuse the token for a missing key ID.
+        header = json.dumps({**decoded[0], "alg": alg}, separators=(",", ":")).encode()
+        encoded = base64.urlsafe_b64encode(header).rstrip(b"=").decode()
+        forms += [f"{encoded}.{claims}.", f"{encoded}.{claims}.{signature}"]
+    return list(dict.fromkeys(forms))
 
 
 def _long_expired(token: str) -> bool:
@@ -852,13 +1001,21 @@ def _differs(allowed: str, expired: str) -> bool:
     return bool(
         missing
         or _key(head) != _key(old_head)
+        or _type(allowed) != _type(expired)
         or good.get("iss") != old.get("iss")
+        or good.get("sub") != old.get("sub")
         or _missing_scopes(allowed, expired)
     )
 
 
 def _key(header: dict[str, Any]) -> tuple[Any, Any]:
     return header.get("alg"), header.get("kid")
+
+
+def _type(token: str) -> str:
+    """The typ of a JWT's header, such as at+jwt. A server may refuse a token for it."""
+    kind = (_decode(token) or ({}, {}))[0].get("typ", "JWT")
+    return str(kind).lower().removeprefix("application/")
 
 
 def _missing_scopes(allowed: str, denied: str) -> set[str]:

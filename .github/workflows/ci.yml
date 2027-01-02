@@ -174,8 +174,17 @@ jobs:
           printf 'add_note\nread_note\n' > deployed.txt
           printf 'add_note\nread_note\nhidden_tool\n' > hidden.txt
 
+      # The install must not load a module from a folder that the job put on PYTHONPATH.
+      - name: Plant a build backend
+        run: |
+          mkdir -p planted/hatchling
+          echo 'raise SystemExit("loaded from the checkout")' > planted/hatchling/__init__.py
+
       - name: Correct server
+        id: correct
         uses: ./
+        env:
+          PYTHONPATH: ${{ github.workspace }}/planted
         with:
           config: correct.toml
           deployment: ${{ github.sha }}
@@ -234,12 +243,16 @@ jobs:
           FLAWED: ${{ steps.flawed.outcome }} ${{ steps.flawed.outputs.exit-code }}
           UNLOCKED: ${{ steps.unlocked.outcome }} ${{ steps.unlocked.outputs.exit-code }}
           UNUSABLE: ${{ steps.unusable.outcome }} ${{ steps.unusable.outputs.exit-code }}
+          REPORT: ${{ steps.correct.outputs.report-file }}
           SARIF: ${{ steps.flawed.outputs.sarif-file }}
+          STALE: ${{ steps.unusable.outputs.sarif-file }}
         run: |
           [ "$FLAWED" = "failure 1" ]
           [ "$HIDDEN" = "failure 1" ]
           [ "$UNLISTED" = "failure 2" ]
           [ "$UNUSABLE" = "failure 2" ]
           [ "$UNLOCKED" = "failure 2" ]
-          # The unusable run removes the SARIF of the run before it, so nothing stale is uploaded.
-          [ -n "$SARIF" ] && [ ! -f "$SARIF" ]
+          # The unusable run has no SARIF, so nothing stale is uploaded. Earlier reports stay.
+          [ -z "$STALE" ]
+          [ -f "$SARIF" ]
+          grep -q '"checks_exit_code": 0' "$REPORT"

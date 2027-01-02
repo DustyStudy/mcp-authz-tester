@@ -11,8 +11,16 @@ Security fixes. Each one below could give a `PASS` that proved nothing, unless i
 - **Audience tokens.** Both tokens must have the same key ID and algorithm, the denied one must not be for Microsoft Graph, and `scope` and `scp` both count. An `exp` or `nbf` written as text is compared too, and an unusable one counts as expired.
 - **Repeated tries.** When `other_args` or a made-up token is tried a second time, that try must be refused as well.
 - **Refusal text.** Error texts that the MCP client writes itself, such as "Not Found" for an HTTP 404, no longer count as `refusal`.
-- **Markers** are also found in the names of structured content.
-- **Large responses** are cut off at 16 MB, and compressed ones are not unpacked, so a server can't exhaust the memory.
+- **Second try.** After the allowed call has worked, every refused token makes its call once more, and a server that now lets it through gets a `FAIL`. This finds a sign-in or a result that is cached for everyone. Before, only made-up tokens were tried again.
+- **Older protocol versions.** `audience` and `token` checks also try the tool as an older client would, because a server may check the token only for the newest version. A direct call that gets a redirect, an unclear error or, for `audience`, an HTTP 403 no longer counts as a refusal.
+- **Unsigned tokens** are tried in four forms, because some servers block only the exact text `none` or only an empty signature.
+- **Expired and audience tokens.** The expired token must be for the same user as the allowed one. Tokens that differ in type (`typ`) give `INCONCLUSIVE` when the denied one is refused.
+- **Coverage** is `INCONCLUSIVE` if a role's token has expired.
+- **Markers** are also found in the names of structured content, in the body of an HTTP error, as a JSON number, and in JSON that is escaped inside a text.
+- **CI commands.** A tool name from the server is printed without brackets, because GitHub and Azure Pipelines run `##[command]` or `##vso[command]` anywhere in a line.
+- **Output files.** A path that is also the config or the list of deployed tools is refused, where it used to delete that file. An old report that can't be deleted is emptied.
+- **Action.** A `PYTHONPATH` of the job can no longer replace the build backend during the install. Each use writes its reports to a new folder, and `category` keeps the alerts of several servers apart.
+- **Large responses** are cut off at 16 MB, and compressed ones are not unpacked, and the cursors of a tool list count too, so a server can't exhaust the memory.
 - **Token parts** in tool names are hidden, not only whole tokens. `--expect-url` is compared before any token is read.
 - An altered opaque token is never the same hex value in capitals, which gave a wrong `FAIL`.
 

@@ -97,12 +97,12 @@ PASS          access      add_note: 'bob' is allowed, and the call returned the 
 | `coverage` | Does the server offer, or did you [deploy](#deployed-tools), a tool that your policy doesn't list? | ASI02:2026 |
 | `sequence` | Can a user make calls in an order your [call order rules](#call-order) forbid? | ASI02:2026 |
 
-Each `audience`, `scope` and `cross_user` check makes the same tool call twice: first with a token that should be refused, then with one that should work. The second call proves the refusal was about access and not a typo or an outage. Going second also means a one-time action, such as an approval, is still available when the denied token tries it.
+Each `audience`, `scope` and `cross_user` check makes the same tool call with a token that should be refused, then with one that should work. The second call proves the refusal was about access and not a typo or an outage. Going second also means a one-time action, such as an approval, is still available when the denied token tries it. Then the denied token tries once more, because a server may now have the allowed user's sign-in or result in a cache. `token` and `access` checks do the same.
 
 ## Test your server
 
 > [!WARNING]
-> The tool makes real tool calls. Test only servers you are authorized to test, use test accounts, and pick calls that are safe to run twice.
+> The tool makes real tool calls. Test only servers you are authorized to test, use test accounts, and pick calls that are safe to repeat.
 
 1. Copy [`examples/authz.toml`](examples/authz.toml) and set your server's URL, tools and arguments.
 2. Get the test tokens from your identity provider and put them in the environment variables the file names. Tokens never go in the file, and the tool never prints their values. From the server's replies it reports only status codes, MCP error codes and the names of tools your policy doesn't list.
@@ -116,9 +116,9 @@ mcp-authz-tester authz.toml
 
 `refusal` is a piece of text that only an authorization error returns, such as `"needs the notes:write scope"`. It is optional for `scope` and `cross_user` checks and `[[tool]]` entries, and worth setting: without it, any tool error counts as a refusal, also one from a broken test record. With it, only an error with that text or an HTTP 403 does.
 
-For the `audience` check, the denied token needs a different `aud` and every scope the allowed token has. Otherwise the server could be refusing it for its scopes. Both tokens must also be signed with the same key and algorithm.
+For the `audience` check, the denied token needs a different `aud` and every scope the allowed token has. Otherwise the server could be refusing it for its scopes. Both tokens must also be signed with the same key and algorithm, and have the same type (`typ`).
 
-A `token` check needs only one working token. It makes the other tokens from it. Add `expired = "name"` to also test a JWT of yours that expired more than five minutes ago. Use one signed with the current key, or the server may refuse it for its key. For opaque tokens, only the missing and the altered token are tested.
+A `token` check needs only one working token. It makes the other tokens from it. Add `expired = "name"` to also test a JWT that expired more than five minutes ago. Use one of the same user, signed with the current key, or the server may refuse it for something else. For opaque tokens, only the missing and the altered token are tested.
 
 A token for the wrong user can make a refusal look right. Say who each token must be for, and the run stops before any call if one is not:
 
@@ -291,7 +291,7 @@ FAIL          sequence    delete_customer: the call with other arguments after '
 These replies count as a refusal:
 
 - `audience`: only HTTP 401. A 403 says the token was accepted but lacks a permission.
-- `audience` and `token`: if the server refuses the token while the tester connects, the tester also calls the tool directly, without connecting first. If that call works, the check is a `FAIL`.
+- `audience` and `token`: if the server refuses the token while the tester connects, the tester also calls the tool directly, without connecting first. If it refuses only the call, the tester tries again as a client that knows older protocol versions. If one of these calls works, the check is a `FAIL`.
 - `token`: HTTP 401 or 403, a tool error or MCP error `-32602`.
 - `scope`, `access` and `cross_user`: a tool error, HTTP 403 or MCP error `-32602`, in reply to the tool call. Other MCP error codes can also mean an outage, so they give `INCONCLUSIVE`.
 - `sequence`: like `scope`, with `refusal` always set.
@@ -334,6 +334,7 @@ steps:
 - Access tokens usually expire within the hour, so fetch fresh ones from your identity provider in an earlier step instead of storing them. Mask each one with `echo "::add-mask::$TOKEN"` before you write it to `$GITHUB_ENV`, or later steps show it in the log. An expired JWT gives `INCONCLUSIVE`, never `PASS`.
 - Releases are immutable, so a version tag such as `v0.4.0` never moves to other code.
 - Alerts need a public repository or GitHub Advanced Security. Without either, set `upload-sarif: "false"`: the job still fails, and the log shows the results.
+- To test more than one server, give each its own `category`, or the alerts of one replace the other's.
 - An alert closes when its check passes again. An `INCONCLUSIVE` result, such as an outage, keeps it open.
 - The upload step may warn about an "inconsistent fingerprint value". It is harmless: the tester sets its own fingerprints, so that each alert keeps following the same check.
 - The job summary shows each tool and role. The `report-file` output is the path of the [evidence report](#evidence), to upload as an artifact. Give that step `if: always()`, so that failures are kept too.
@@ -375,11 +376,11 @@ The lab uses throwaway passwords and listens on loopback only.
 - `sequence` tests only the order you write down. It can't tell why data would leave, and it doesn't try other tools that could do the same. On a live AgentCore gateway it was run with three rules and one Lambda target (30 December 2026, [lab/agentcore](lab/agentcore/README.md)).
 - It supports MCP over Streamable HTTP, not stdio.
 - It never follows a redirect, so that a token goes only to the URL in the config. If a check reports HTTP 307 or 308, use the final URL. Proxy variables such as `HTTPS_PROXY` apply to `https` URLs only.
-- `audience` needs JWT access tokens, because it compares their issuer, audience and scopes. Opaque tokens give `INCONCLUSIVE`. It compares the key ID and algorithm but can't verify signatures, so use a denied token that works at its own service. With Microsoft Entra, don't use a token for Microsoft Graph, because no other service can verify it. Roles and custom permission claims are not compared.
+- `audience` needs JWT access tokens, because it compares their issuer, audience and scopes. Opaque tokens give `INCONCLUSIVE`. It compares the key ID, algorithm and type but can't verify signatures, so use a denied token that works at its own service. With Microsoft Entra, don't use a token for Microsoft Graph, because no other service can verify it. Roles and custom permission claims are not compared.
 - Without a [`claims`](#test-your-server) entry, the tester can't tell that a token is for the wrong user, and a refusal of that user can then count as a `PASS`.
 - Without `refusal`, a tool that fails for another reason, only for the denied user, looks the same as a refusal. So does an expired opaque token if the server accepts it at first and rejects it inside the tool.
 - Without `refusal`, `cross_user` passes when the denied call succeeds without the marker, because that is how a search hides another user's data. Pick a marker that is in the data itself. With `refusal`, a successful call whose text matches also passes, so use `scope`, a `[[tool]]` entry or `effect` for tools that change data.
-- It looks for the marker in the tool's result or MCP error, not in log messages, in the body of an HTTP error, in fields that MCP doesn't define or in a request for more input.
+- It looks for the marker in the tool's result, MCP error or HTTP error, not in log messages, in fields that MCP doesn't define or in a request for more input.
 - It gives up on a response over 16 MB or a compressed one, which it never asks for. The result is then `INCONCLUSIVE`.
 - It doesn't test whether a stolen MCP session ID works without a token.
 - It hides a tool name that holds part of a token, but can't recognize a token that the server has encoded another way or split into short pieces.
