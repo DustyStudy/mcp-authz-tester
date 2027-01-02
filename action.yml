@@ -34,6 +34,11 @@ inputs:
       root. The access policy must list them all. An empty value is an error, not a
       skipped check. The default, "none", skips the comparison.
     default: none
+  category:
+    description: >-
+      Code scanning category of the alerts. Give each server its own if you test more than one,
+      or the upload for one server replaces the alerts of another.
+    default: mcp-authz-tester
   python-version:
     description: Python used to run the tester, 3.12 or newer.
     default: "3.12"
@@ -64,6 +69,7 @@ runs:
       env:
         ACTION_PATH: ${{ github.action_path }}
         PYTHON: ${{ steps.python.outputs.python-path }}
+        PYTHONPATH: "" # pip starts the build in a second Python, which does not inherit -I
       run: |
         "$PYTHON" -I -m venv mcp-authz-tester-venv
         bin=mcp-authz-tester-venv/bin; [ -d "$bin" ] || bin=mcp-authz-tester-venv/Scripts
@@ -82,9 +88,10 @@ runs:
       run: |
         venv="$RUNNER_TEMP/mcp-authz-tester-venv"
         bin="$venv/bin"; [ -d "$bin" ] || bin="$venv/Scripts"
-        sarif="$RUNNER_TEMP/mcp-authz-tester.sarif"
-        report="$RUNNER_TEMP/mcp-authz-tester.json"
-        rm -f "$sarif" "$report"
+        # A new folder, so that a second use in the same job keeps the first one's reports.
+        out=$(mktemp -d "$RUNNER_TEMP/mcp-authz-tester.XXXXXX")
+        sarif="$out/results.sarif"
+        report="$out/report.json"
         options=(--sarif "$sarif" --json "$report" --summary "$GITHUB_STEP_SUMMARY")
         options+=("--deployment=$DEPLOYMENT")
         if [ "$EXPECTED_URL" = any ]; then
@@ -108,7 +115,7 @@ runs:
       uses: github/codeql-action/upload-sarif@536ab0cf61cdc964bbc218ac93b5274e7c297b2c # v4.39.7
       with:
         sarif_file: ${{ steps.test.outputs.sarif }}
-        category: mcp-authz-tester
+        category: ${{ inputs.category }}
 
     - name: Result
       shell: bash

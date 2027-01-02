@@ -50,10 +50,17 @@ def main() -> int:
         help="also compare the policy with this list of tool names, one on each line",
     )
     options = parser.parse_args()
-    for old in (options.sarif, options.json, options.summary):
-        if old and old.is_file():  # or a run that stops early would leave the last run's report
-            with contextlib.suppress(OSError):  # writing it will fail too, and say so
+    outputs = [path for path in (options.sarif, options.json, options.summary) if path]
+    inputs = [path.resolve() for path in (options.config, options.deployed_tools) if path]
+    if any(path.resolve() in inputs for path in outputs):
+        parser.error("an output file must not be the config or the list of deployed tools")
+    for old in outputs:
+        if old.is_file():  # or a run that stops early would leave the last run's report
+            try:
                 old.unlink()
+            except OSError:  # a file that can be written may still not be deletable
+                with contextlib.suppress(OSError):  # writing it will fail too, and say so
+                    old.write_text("", encoding="utf-8")
     try:
         config = load(options.config, options.expect_url)
         if options.deployed_tools is not None:

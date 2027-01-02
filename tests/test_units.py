@@ -234,10 +234,12 @@ def test_token_check_takes_expired_but_not_denied(write):
 
 def test_altered_token_keeps_its_claims():
     token = jwt.encode({"sub": "x"}, "k" * 32, algorithm="HS256")
-    for bad in (checks._altered(token), checks._unsigned(token)):
+    for bad in (checks._altered(token), *checks._unsigned(token)):
         assert bad != token and checks._claims(bad) == {"sub": "x"}
-    assert jwt.get_unverified_header(checks._unsigned(token)) == {"alg": "none", "typ": "JWT"}
-    assert checks._altered("opaque") != "opaque" and checks._unsigned("opaque") is None
+    forms = checks._unsigned(token)
+    assert [jwt.get_unverified_header(t)["alg"] for t in forms] == ["none", "none", "nOnE", "nOnE"]
+    assert [t.rpartition(".")[2] for t in forms] == ["", token.rpartition(".")[2]] * 2
+    assert checks._altered("opaque") != "opaque" and checks._unsigned("opaque") == []
 
 
 def test_example_config_loads(monkeypatch):
@@ -251,7 +253,7 @@ def test_example_config_loads(monkeypatch):
 def test_made_tokens_keep_the_header_and_only_the_signature_changes(headers):
     token = jwt.encode({"sub": "x"}, "k" * 32, algorithm="HS256", headers=headers)
     header, claims = checks._decode(token)
-    assert checks._decode(checks._unsigned(token)) == ({**header, "alg": "none"}, claims)
+    assert checks._decode(checks._unsigned(token)[0]) == ({**header, "alg": "none"}, claims)
     assert checks._altered(token).rpartition(".")[0] == token.rpartition(".")[0]
 
 
