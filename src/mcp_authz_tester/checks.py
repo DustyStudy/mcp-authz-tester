@@ -9,8 +9,8 @@ from __future__ import annotations
 import asyncio
 import base64
 import contextlib
-import functools
 import hashlib
+import html
 import json
 import math
 import re
@@ -162,14 +162,9 @@ async def _judge(config: Config, check: Check) -> tuple[Verdict, str]:
     if effect and effect.shown is not True:
         return Verdict.INCONCLUSIVE, f"{worked}, but {effect.detail}"
     late, seen = await _retry(config, denied, check)
-    return (
-        (late, f"the call with the denied token {check.denied!r} {seen}")
-        if late
-        else (
-            verdict,
-            outcome,
-        )
-    )
+    if late:
+        return late, f"the call with the denied token {check.denied!r} {seen}"
+    return verdict, outcome
 
 
 async def _retry(config: Config, token: str, check: Check) -> tuple[Verdict | None, str]:
@@ -177,13 +172,20 @@ async def _retry(config: Config, token: str, check: Check) -> tuple[Verdict | No
 
     Gives a verdict only if that changes what the refusal proved.
     """
-    call = _fill(check, uuid.uuid4().hex) if check.effect else check
-    reply, note = await _call(config.url, token, call, config.session_header)
+    reply, note, effect = await _try(config, token, check, denied=True)
     verdict = _verdict(check.kind, reply, strict=bool(check.refusal))
-    # After a one-time action, the tool may give another reason. Only a 401 rejects an audience.
-    if verdict is Verdict.FAIL or (check.kind == "audience" and verdict is not Verdict.PASS):
-        return verdict, f"{reply}{note} after the allowed call"
-    return None, ""
+    if reply is Reply.LEAKED and check.kind in ("scope", "access"):
+        verdict = Verdict.INCONCLUSIVE  # "INV-7 was already approved" shows no second approval
+    verdict, seen = _with_effect(verdict, effect)
+    # After a one-time action, the tool may refuse for another reason. That alone changes nothing,
+    # but only a 401 rejects an audience.
+    other_reason = reply in (Reply.REFUSED, Reply.UNAUTHORIZED, Reply.TURNED_AWAY, Reply.ERROR)
+    unseen = effect is not None and effect.shown is None
+    if verdict is Verdict.PASS or (
+        verdict is Verdict.INCONCLUSIVE and other_reason and check.kind != "audience" and not unseen
+    ):
+        return None, ""
+    return verdict, f"{reply}{note} after the allowed call{seen}"
 
 
 @dataclass(frozen=True)
@@ -256,17 +258,19 @@ async def _judge_tokens(config: Config, check: Check) -> list[Result]:
         "no token": [None],
         "an altered token": [_altered(allowed)],
     }
+    cut = allowed[: allowed.rfind(".") + 1]  # some servers skip a signature that is not there
+    if _decode(allowed) and cut != allowed:
+        calls["an altered token"].append(cut)
     if unsigned := _unsigned(allowed):
         calls["an unsigned token (alg none)"] = [*unsigned]
     old = f"the expired token {check.denied!r}" if check.denied else None
     if old:
         calls[old] = [config.tokens[check.denied]]
 
-    async def attempt(name: str) -> tuple[Reply, str]:
+    async def attempt(forms: list[str | None]) -> tuple[Reply, str]:
         """What became of the token, or of the form of it that got furthest."""
-        first, *more = calls[name]
-        reply = await _call(config.url, first, check, config.session_header)
-        for form in more:
+        reply = await _call(config.url, forms[0], check, config.session_header)
+        for form in forms[1:]:
             if _verdict("token", reply[0]) is not Verdict.PASS:
                 break
             other = await _call(config.url, form, check, config.session_header)
@@ -274,16 +278,14 @@ async def _judge_tokens(config: Config, check: Check) -> list[Result]:
                 reply = other
         return reply
 
-    # At the same time: none of them should change anything, and the real token comes after them.
-    replies = dict(zip(calls, await asyncio.gather(*map(attempt, calls)), strict=True))
+    replies = {name: await attempt(forms) for name, forms in calls.items()}
     control, control_note = await _call(config.url, allowed, check, config.session_header)
-    retried = [
-        name
+    # Again, now that the server has seen the real token and may have cached its claims or user.
+    again = {
+        name: await attempt(calls[name][:1])
         for name, (reply, _) in replies.items()
         if control is Reply.EXPOSED and _verdict("token", reply) is Verdict.PASS
-    ]
-    # Again, now that the server has seen the real token and may have cached its claims or user.
-    again = dict(zip(retried, await asyncio.gather(*map(attempt, retried)), strict=True))
+    }
     results = []
     for name, (reply, note) in replies.items():
         when = ""
@@ -706,11 +708,12 @@ async def _call(
             http_status = f"HTTP {connecting}, " if connecting >= 300 else ""
             return Reply.ERROR, f" before the tool was called ({http_status}{type(e).__name__})"
     outcome = outcome or (Reply.ERROR, "")
-    refused = outcome[0] in (Reply.UNAUTHORIZED, Reply.FORBIDDEN)
-    if refused and check.kind in ("audience", "token") and not legacy:
+    if check.kind not in ("audience", "token") or legacy:
+        return outcome
+    if outcome[0] is Reply.FORBIDDEN or _verdict(check.kind, outcome[0]) is Verdict.PASS:
         # Anyone can choose an older protocol version, which may have its own way to the tool.
         direct = await _call_directly(url, token, check, session_header)
-        if direct and direct[0] in _RAN:
+        if direct and direct[0] in _RAN and _verdict(check.kind, direct[0]) is not Verdict.PASS:
             return direct
         if version in MODERN_PROTOCOL_VERSIONS:
             reply, note = await _call(url, token, check, session_header, legacy=True)
@@ -733,9 +736,18 @@ async def _call_directly(
         "io.modelcontextprotocol/clientInfo": {"name": "mcp-authz-tester", "version": "0"},
         "io.modelcontextprotocol/clientCapabilities": {},
     }
-    note, unproven = " without connecting first", None
+    note, unproven, status = " without connecting first", None, 0
+
+    def doubt(reply: Reply, why: str = "") -> None:
+        """Remember an answer that is not a 401. What proves nothing outweighs a refusal."""
+        nonlocal unproven
+        if unproven is None or unproven[0] is not Reply.ERROR:
+            unproven = reply, f"{note}{why}" if reply is Reply.ERROR else f"{why}{note}"
+
     # As older clients do: without a version, or with one, which some servers demand.
     for extra, older in (({"_meta": modern}, ""), ({}, ""), ({}, LATEST_HANDSHAKE_VERSION)):
+        if older and status == 401:  # the server looked at the token and not at the version
+            break
         headers = {"Accept": "application/json, text/event-stream"}
         if older:
             headers["MCP-Protocol-Version"] = older
@@ -758,7 +770,10 @@ async def _call_directly(
                 answer = await _answer(response)
                 if "result" in answer:
                     reply, why = _reply(CallToolResult.model_validate(answer["result"]), check)
-                    return reply, why + note
+                    if reply is not Reply.REFUSED:
+                        return reply, why + note
+                    doubt(reply, why)  # the tool may still run for the next form
+                    continue
         except Exception as e:  # noqa: BLE001
             return Reply.ERROR, f"{note} ({type(e).__name__})"
         error = answer.get("error")
@@ -770,13 +785,13 @@ async def _call_directly(
         if code == HEADER_MISMATCH:
             # It looked at the call and not at the token. The tool needs headers that only its
             # listing names.
-            unproven = Reply.ERROR, f"{note} (header mismatch)"
+            doubt(Reply.ERROR, " (header mismatch)")
         elif status == 403 and check.kind == "audience":  # it may have accepted the token
-            unproven = Reply.FORBIDDEN, note
+            doubt(Reply.FORBIDDEN)
         elif status < 300 and "error" in answer:  # as in _failure
-            unproven = (Reply.REFUSED if code == INVALID_PARAMS else Reply.ERROR), note
+            doubt(Reply.REFUSED if code == INVALID_PARAMS else Reply.ERROR)
         elif status < 400 or status >= 500 or status in (408, 429):
-            return Reply.ERROR, f"{note} (HTTP {status})"
+            doubt(Reply.ERROR, f" (HTTP {status})")
     return unproven
 
 
@@ -894,28 +909,41 @@ def _leaks(body: bytes | None, check: Check) -> bool:
     text: Any = body.decode("utf-8", "replace")
     with contextlib.suppress(ValueError, RecursionError):
         text = json.loads(text)
-    # Not the names that JSON-RPC itself uses. Names in an error's data are found by others.
-    return _holds(check.marker, text, keys=not (isinstance(text, dict) and "jsonrpc" in text))
+    if not (isinstance(text, dict) and "jsonrpc" in text):
+        return _holds(check.marker, text, keys=True)
+    # Not what JSON-RPC itself adds, such as the ID of the call. The names in an error's data are
+    # found by others.
+    found = {key: value for key, value in text.items() if key not in ("jsonrpc", "id")}
+    result = found.get("result")
+    content = result.get("structuredContent") if isinstance(result, dict) else None
+    return _holds(check.marker, found) or _holds(check.marker, content, keys=True)
 
 
 def _holds(marker: str, value: Any, *, keys: bool = False) -> bool:
-    """Is the marker in the value, also as a number or escaped as in JSON?"""
+    """Is the marker in the value, also as a number or escaped as in HTML or JSON?"""
     text = _text(value, keys=keys, number=marker)
-    return marker in text or ("\\" in text and bool(_escaped(marker).search(text)))
+    if marker in text or ("&" in text and marker in html.unescape(text)):
+        return True
+    for _ in range(2):  # JSON in a string may itself be in JSON in a string
+        if "\\" not in text:
+            break
+        text = _unescape(text)
+        if marker in text:
+            return True
+    return False
 
 
-@functools.lru_cache
-def _escaped(marker: str) -> re.Pattern[str]:
-    """The marker in JSON inside a string, where any character may be written as \\uXXXX."""
-    parts = []
-    for char in marker:
-        code = char.encode("utf-16-be").hex()
-        units = "".join(rf"\\u(?i:{code[i : i + 4]})" for i in range(0, len(code), 4))
-        forms = [units, re.escape(char)]
-        if char in '"\\/':
-            forms.insert(0, re.escape(f"\\{char}"))
-        parts.append(f"(?:{'|'.join(forms)})")
-    return re.compile("".join(parts))
+def _unescape(text: str) -> str:
+    """Undo the escapes of a JSON string, which may be anywhere in the text."""
+    control = {"b": "\b", "f": "\f", "n": "\n", "r": "\r", "t": "\t"}
+
+    def plain(escape: re.Match[str]) -> str:
+        code = escape[1]
+        return chr(int(code[1:], 16)) if len(code) == 5 else control.get(code, code)
+
+    text = re.sub(r"\\(u[0-9a-fA-F]{4}|.)", plain, text)
+    # Characters such as emoji are written as two escapes.
+    return text.encode("utf-16", "surrogatepass").decode("utf-16", "replace")
 
 
 def _text(value: Any, *, keys: bool = False, number: str = "") -> str:

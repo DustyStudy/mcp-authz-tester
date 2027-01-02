@@ -193,7 +193,7 @@ marker = "hello {unique}"              # text it returns only if the call took e
 wait = 5                               # seconds to wait before looking, 0 to 60, default 2
 ```
 
-The tester makes the denied call, waits and looks once. If the change is there, the check is a `FAIL`, whatever the server answered. Each allowed call must then make a change that `auditor` can see after the same wait. Otherwise the result is `INCONCLUSIVE`, because not seeing a change would prove nothing.
+The tester makes the denied call, waits and looks. After the allowed calls it does so once more. If the change is there, the check is a `FAIL`, whatever the server answered. Each allowed call must then make a change that `auditor` can see after the same wait. Otherwise the result is `INCONCLUSIVE`, because not seeing a change would prove nothing.
 
 - **Pick a reader who sees every user's data.** If the denied user's change lands where the reader can't look, the check can pass wrongly. It can't use the token of an allowed user, and it shouldn't be another token of one, because seeing your own change says nothing about anyone else's. The tester also looks as the denied user. If the server refuses that look, for any reason, the output says so, and only the reader's view counts.
 - **Set `wait` longer than your slowest queue.** A change that shows up later is missed, and so is one that is gone again by then.
@@ -291,7 +291,7 @@ FAIL          sequence    delete_customer: the call with other arguments after '
 These replies count as a refusal:
 
 - `audience`: only HTTP 401. A 403 says the token was accepted but lacks a permission.
-- `audience` and `token`: if the server refuses the token while the tester connects, the tester also calls the tool directly, without connecting first. If it refuses only the call, the tester tries again as a client that knows older protocol versions. If one of these calls works, the check is a `FAIL`.
+- `audience` and `token`: if the server refuses the token while the tester connects, the tester also calls the tool directly, without connecting first. If it refuses only the call, the tester tries again as a client that knows older protocol versions. So one `token` check sends up to about 60 requests, one after another; if your server limits requests, the check can end as `INCONCLUSIVE`. If one of these calls works, the check is a `FAIL`.
 - `token`: HTTP 401 or 403, a tool error or MCP error `-32602`.
 - `scope`, `access` and `cross_user`: a tool error, HTTP 403 or MCP error `-32602`, in reply to the tool call. Other MCP error codes can also mean an outage, so they give `INCONCLUSIVE`.
 - `sequence`: like `scope`, with `refusal` always set.
@@ -382,6 +382,7 @@ The lab uses throwaway passwords and listens on loopback only.
 - Without `refusal`, `cross_user` passes when the denied call succeeds without the marker, because that is how a search hides another user's data. Pick a marker that is in the data itself. With `refusal`, a successful call whose text matches also passes, so use `scope`, a `[[tool]]` entry or `effect` for tools that change data.
 - It looks for the marker in the tool's result, MCP error or HTTP error, not in log messages, in fields that MCP doesn't define or in a request for more input.
 - It gives up on a response over 16 MB or a compressed one, which it never asks for. The result is then `INCONCLUSIVE`.
+- `token` doesn't try tokens signed with another key, such as one that the token's own header names (`jwk`, `jku`, `x5u`, `kid`), or with your public key as an HMAC secret.
 - It doesn't test whether a stolen MCP session ID works without a token.
 - It hides a tool name that holds part of a token, but can't recognize a token that the server has encoded another way or split into short pieces.
 - It doesn't check whether your server forwards the user's token to other services. That can't be seen from outside.

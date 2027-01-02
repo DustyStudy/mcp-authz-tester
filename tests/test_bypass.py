@@ -1,6 +1,7 @@
 """Servers that let a denied call through in a way that one plain try doesn't show."""
 
 import asyncio
+import html
 import json
 import sys
 
@@ -10,7 +11,7 @@ from test_hostile import HIDDEN, INIT, JSON, LISTED, OK, run, serve, signed, tex
 
 from mcp_authz_tester import checks, cli
 from mcp_authz_tester.checks import Verdict
-from mcp_authz_tester.config import Check, Config, Tool
+from mcp_authz_tester.config import Check, Config, Effect, Tool
 
 EVENTS = {"content-type": "text/event-stream"}
 UNAUTHORIZED = (401, {}, b"")
@@ -238,9 +239,11 @@ MARKER = 'Zoë "A/B" \\ 😀'
         json.dumps(MARKER, ensure_ascii=False),
         json.dumps(MARKER).replace("/", "\\/"),
         json.dumps(MARKER).replace('\\"', "\\u0022").replace("\\u00eb", "\\u00EB"),
+        json.dumps(json.dumps({"name": MARKER})),
+        html.escape(MARKER),
     ],
 )
-def test_marker_is_found_in_json_inside_a_string(escaped):
+def test_marker_is_found_when_it_is_escaped(escaped):
     assert checks._holds(MARKER, ["{" + escaped + "}"])
     assert not checks._holds(MARKER, ["{" + escaped.replace("A", "C") + "}"])
 
@@ -323,3 +326,132 @@ def test_output_path_cannot_be_an_input(tmp_path, monkeypatch, option, name):
         cli.main()
     assert stopped.value.code == 2
     assert (tmp_path / name).read_text(encoding="utf-8") == "keep"
+
+
+def test_signature_that_is_left_out_is_tried():
+    def accepts(token):
+        return token and (not token.rpartition(".")[2] and "none" not in alg(token).lower())
+
+    def alg(token):
+        return jwt.get_unverified_header(token)["alg"]
+
+    got = judge(lambda token: accepts(token) or verified(token))
+    assert got["an altered token"] is Verdict.FAIL
+    assert got["an unsigned token (alg none)"] is Verdict.PASS
+
+
+TOOL_ERROR = {"result": {**REFUSED["result"], "resultType": "complete"}}
+
+
+@pytest.mark.parametrize(
+    ("first", "public"),
+    [
+        ((500, {}, b""), False),
+        ({"error": {"code": -32020, "message": "x"}}, False),
+        (HIDDEN, False),
+        (HIDDEN, True),
+        (TOOL_ERROR, False),
+        (TOOL_ERROR, True),
+    ],
+)
+@pytest.mark.parametrize("opens", [True, False])
+def test_every_form_of_a_direct_call_is_tried(first, public, opens):
+    """Only the form without a version runs the tool. If none does, an error stays an error."""
+    newest = {}
+
+    def answer(method, denied):
+        if not denied:
+            return OK if method == "tools/call" else None
+        if method != "tools/call":
+            return {"result": DISCOVER} if public and method == "server/discover" else UNAUTHORIZED
+        if "_meta" in newest["params"]:
+            return first
+        return OK if opens else HIDDEN
+
+    check = Check("token", "approve", "good", "", "SECRET")
+    with serve(answer, newest=newest) as url:
+        reply, _ = asyncio.run(checks._call(url, "bad-token", check))
+    if opens:
+        assert reply is checks.Reply.EXPOSED
+    elif first in (HIDDEN, TOOL_ERROR):
+        assert reply is checks.Reply.REFUSED
+    else:
+        assert reply is checks.Reply.ERROR
+
+
+@pytest.mark.parametrize("refusal", [HIDDEN, TOOL_ERROR])
+def test_session_of_an_older_version_is_tried_after_a_tool_error(refusal):
+    newest = {}
+
+    def answer(method, denied):
+        modern = "_meta" in (newest["params"] or {})
+        if method == "server/discover":
+            return {"result": DISCOVER}
+        if method != "tools/call":
+            return None
+        if modern and not denied:
+            return {"result": {**OK["result"], "resultType": "complete"}}
+        if modern or "mcp-session-id" not in newest["names"]:
+            return refusal
+        return OK
+
+    check = Check("token", "approve", "good", "", "SECRET")
+    with serve(answer, newest=newest) as url:
+        reply, note = asyncio.run(checks._call(url, "bad-token", check))
+    assert reply is checks.Reply.EXPOSED and "older protocol version" in note
+
+
+@pytest.mark.parametrize("kind", ["scope", "access"])
+@pytest.mark.parametrize(
+    ("reply", "writes", "expected"),
+    [
+        (REFUSED, True, Verdict.FAIL),
+        (REFUSED, False, Verdict.PASS),
+        (text("done"), False, Verdict.INCONCLUSIVE),
+        (text("SECRET already", is_error=True), False, Verdict.INCONCLUSIVE),
+        (text("SECRET already", is_error=True), True, Verdict.FAIL),
+        (text("already done", is_error=True), False, Verdict.PASS),
+    ],
+)
+def test_second_try_of_a_denied_write_is_judged_by_its_effect(kind, reply, writes, expected):
+    written, newest = [], {}
+
+    def answer(method, denied):
+        if method != "tools/call":
+            return tool_list("approve") if method == "tools/list" else None
+        call = newest["params"]
+        if call["name"] == "list":
+            return text(" ".join(written) or "nothing")
+        if denied and not written:
+            return REFUSED
+        if not denied or writes:
+            written.append(call["arguments"]["text"])
+        return reply if denied else OK
+
+    read = Check("effect", "list", "reader", "", "{unique}")
+    args, effect = {"text": "{unique}"}, Effect(read, 0.01)
+    check = Check(kind, "approve", "good", "bad", "SECRET", args, 1, "not allowed", effect=effect)
+    tool = Tool("approve", ("good",), "SECRET", args, refusal="not allowed", effect=effect)
+    tokens = {"good": "good-token", "bad": "bad-token", "reader": "reader-token"}
+    with serve(answer, newest=newest) as url:
+        config = Config(url, None, tokens, (check,))
+        if kind == "access":
+            config = Config(url, None, tokens, (), ("bad", "good"), (tool,))
+        results = asyncio.run(checks.run(config))
+    assert next(r.verdict for r in results if r.check.denied == "bad") is expected
+
+
+@pytest.mark.parametrize("marker", ["0", "1", "2", "3", "2.0"])
+def test_what_json_rpc_adds_to_an_http_error_is_no_leak(marker):
+    ids = []
+
+    def answer(method, denied):
+        error = {"jsonrpc": "2.0", "id": ids[-1], "error": {"code": -32001, "message": "no"}}
+        if not denied or method != "tools/call":
+            return None
+        return (403, JSON, json.dumps(error).encode())
+
+    check = Check("scope", "approve", "good", "bad", marker)
+    with serve(answer, ids=ids) as url:
+        reply, _ = asyncio.run(checks._call(url, "bad-token", check))
+    assert reply is checks.Reply.FORBIDDEN
