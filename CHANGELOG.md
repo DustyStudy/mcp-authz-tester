@@ -7,12 +7,13 @@ What changed in each release, and what to do when you upgrade.
 Security fixes. Each one below could give a `PASS` that proved nothing, unless it says otherwise.
 
 - **Direct calls.** If a server refuses a token while the tester connects, `audience` and `token` checks now also call the tool without connecting. A server that checks the token only while connecting gets a `FAIL`.
+- **Connections** are kept open for the calls of one user and never shared between two, so the extra calls take about as long as before.
 - **Token values.** A token with quotes, spaces or a `Bearer` prefix stops the run with exit code 2. A JWT with stray characters or a repeated claim is not read as a JWT.
 - **Audience tokens.** Both tokens must have the same key ID and algorithm, the denied one must not be for Microsoft Graph, and `scope` and `scp` both count. An `exp` or `nbf` written as text is compared too, and an unusable one counts as expired.
 - **Repeated tries.** When `other_args` or a made-up token is tried a second time, that try must be refused as well.
 - **Refusal text.** Error texts that the MCP client writes itself, such as "Not Found" for an HTTP 404, no longer count as `refusal`.
 - **Second try.** After the allowed call has worked, every refused token makes its call once more, and a server that now lets it through gets a `FAIL`. For a check with `effect`, the data is read back again too. This finds a sign-in or a result that is cached for everyone. Before, only made-up tokens were tried again.
-- **Older protocol versions.** `audience` and `token` checks also try the tool as an older client would, because a server may check the token only for the newest version. A direct call that gets a redirect, an unclear error or, for `audience`, an HTTP 403 no longer counts as a refusal.
+- **Older protocol versions.** `audience` and `token` checks also try the tool as an older client would, because a server may check the token only for the newest version. If the server refuses the token while the tester connects, a direct call that gets a redirect or an unclear error no longer counts as a refusal. For `audience`, an HTTP 403 on any of these ways doesn't either.
 - **Unsigned tokens** are tried in four forms, because some servers block only the exact text `none` or only an empty signature. The altered token is also tried with its signature left out.
 - **Expired and audience tokens.** The expired token must be for the same user as the allowed one. Tokens that differ in type (`typ`) give `INCONCLUSIVE` when the denied one is refused.
 - **Coverage** is `INCONCLUSIVE` if a role's token has expired.

@@ -55,6 +55,7 @@ def serve(answer, paths=None, ids=None, newest=None):
             token = dict(scope["headers"]).get(b"authorization", b"").decode()
             names = {name.decode() for name, _ in scope["headers"]}
             newest.update(authorization=token, params=request.get("params"), names=names)
+            newest.update(client=scope["client"])
         reply = answer(request["method"], denied)
         if reply is None:
             reply = {
@@ -245,7 +246,7 @@ def test_bad_token_accepted_only_after_the_real_one_was_seen():
     good = jwt.encode({"sub": "x"}, "k" * 32)
     seen = []
 
-    async def call(_url, token, _check, session_header):
+    async def call(_url, token, _check, session_header, **_):
         assert session_header == "x-session"  # a server may need it on every call
         reply = checks.Reply.EXPOSED if token == good or (token and seen) else None
         if token == good:
