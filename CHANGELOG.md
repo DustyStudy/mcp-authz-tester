@@ -2,7 +2,7 @@
 
 What changed in each release, and what to do when you upgrade.
 
-## Unreleased
+## v0.5.0 (2027-01-02)
 
 Security fixes. Each one below could give a `PASS` that proved nothing, unless it says otherwise.
 

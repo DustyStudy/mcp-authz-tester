@@ -10,7 +10,7 @@ Signing users in is only half of MCP security. The server must also reject token
 
 [Quick start](#quick-start) · [Test your server](#test-your-server) · [Access policy](#access-policy) · [Denied writes](#denied-writes) · [Call order](#call-order) · [Results](#results) · [Evidence](#evidence) · [GitHub Action](#github-action) · [Tested with](#tested-with) · [Limits](#limits)
 
-**What's new:** v0.4.0 tests that [approving one action doesn't allow another](#call-order), and compares your policy with the [tools you deployed](#deployed-tools), so a tool hidden from every role no longer goes unnoticed. See the [changelog](CHANGELOG.md).
+**What's new:** v0.5.0 finds more servers that let a refused token through: every refused token gets a [second try](#what-it-checks) after the allowed call, and `audience` and `token` checks also call the tool as an older client would and without connecting first. Some results that were a `PASS` can now be `INCONCLUSIVE`. See the [changelog](CHANGELOG.md).
 
 A 108-second film (narrated):
 
@@ -321,7 +321,7 @@ permissions:
 
 steps:
   - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-  - uses: DustyStudy/mcp-authz-tester@v0.4.0 # or the full commit SHA of the release
+  - uses: DustyStudy/mcp-authz-tester@v0.5.0 # or the full commit SHA of the release
     with:
       config: authz.toml
       expected-url: ${{ vars.MCP_URL }}
@@ -332,7 +332,7 @@ steps:
 ```
 
 - Access tokens usually expire within the hour, so fetch fresh ones from your identity provider in an earlier step instead of storing them. Mask each one with `echo "::add-mask::$TOKEN"` before you write it to `$GITHUB_ENV`, or later steps show it in the log. An expired JWT gives `INCONCLUSIVE`, never `PASS`.
-- Releases are immutable, so a version tag such as `v0.4.0` never moves to other code.
+- Releases are immutable, so a version tag such as `v0.5.0` never moves to other code.
 - Alerts need a public repository or GitHub Advanced Security. Without either, set `upload-sarif: "false"`: the job still fails, and the log shows the results.
 - To test more than one server, give each its own `category`, or the alerts of one replace the other's.
 - An alert closes when its check passes again. An `INCONCLUSIVE` result, such as an outage, keeps it open.
