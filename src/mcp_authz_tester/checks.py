@@ -18,6 +18,7 @@ import time
 import uuid
 from collections import Counter
 from collections.abc import AsyncIterator
+from contextvars import ContextVar
 from dataclasses import dataclass, replace
 from enum import StrEnum
 from typing import Any
@@ -75,8 +76,6 @@ class Reply(StrEnum):
 
 
 WORKS = (Reply.EXPOSED, "")
-# The server ran the call, or the tool itself turned it down.
-_RAN = (Reply.EXPOSED, Reply.LEAKED, Reply.EMPTY, Reply.REFUSED)
 # Error texts that the MCP client writes itself, some from the HTTP status alone. They say nothing
 # about access, even if they hold the refusal text.
 _FROM_STATUS = {
@@ -103,15 +102,21 @@ async def run(config: Config) -> list[Result]:
     # First, so that no other check's calls are in the history that these rules look at.
     for sequence in config.sequences:
         results += await _judge_sequence(config, sequence)
-    for check in config.checks:
-        if check.kind == "token":
-            results += await _judge_tokens(config, check)
-        else:
-            results.append(Result(check, *await _judge(config, check)))
-    if config.tools:
-        results.append(await _judge_coverage(config))
-    for tool in config.tools:
-        results += await _judge_tool(config, tool)
+    connections = _Connections(config)
+    earlier = _connections.set(connections)  # not before, because those rules need new sessions
+    try:
+        for check in config.checks:
+            if check.kind == "token":
+                results += await _judge_tokens(config, check)
+            else:
+                results.append(Result(check, *await _judge(config, check)))
+        if config.tools:
+            results.append(await _judge_coverage(config))
+        for tool in config.tools:
+            results += await _judge_tool(config, tool)
+    finally:
+        _connections.reset(earlier)
+        await connections.aclose()
     return _with_ids(results)
 
 
@@ -274,7 +279,8 @@ async def _judge_tokens(config: Config, check: Check) -> list[Result]:
             if _verdict("token", reply[0]) is not Verdict.PASS:
                 break
             other = await _call(config.url, form, check, config.session_header)
-            if other[0] in (Reply.EXPOSED, Reply.LEAKED, Reply.EMPTY):
+            # Another error says little about an odd form, but after a 429 nobody looked at it.
+            if other[0] in (Reply.EXPOSED, Reply.LEAKED, Reply.EMPTY) or _limited(other):
                 reply = other
         return reply
 
@@ -598,7 +604,78 @@ async def _restrict(response: httpx2.Response) -> None:
     response.stream = _Capped(response.stream)
 
 
-def _http(url: str, token: str | None, *hooks: Any, session_header: str = "") -> httpx2.AsyncClient:
+class _Connections:
+    """The connections of one user, kept from call to call to save the handshakes.
+
+    Two users never share one, because a server may remember who signed in on a connection. The
+    tokens that the tester makes up count as one user.
+    """
+
+    def __init__(self, config: Config) -> None:
+        self.config = config
+        self.user: str | None = None
+        self.owner: httpx2.AsyncClient | None = None
+
+    async def send(self, token: str | None, request: httpx2.Request) -> httpx2.Response:
+        user = token if token in self.config.tokens.values() else None
+        if self.owner is None or user != self.user:
+            await self.aclose()  # a server may allow only a few at a time
+            self.user, self.owner = user, self.open()
+        opened = False
+
+        async def trace(event: str, _: Any) -> None:
+            nonlocal opened
+            opened |= event.startswith("connection.connect")
+
+        request.extensions["trace"] = trace
+        while True:
+            try:
+                return await self.owner.send(
+                    request, auth=None, stream=True, follow_redirects=False
+                )
+            except (httpx2.RemoteProtocolError, httpx2.ReadError, httpx2.WriteError):
+                if opened:  # otherwise the server had closed a connection of an earlier call
+                    raise
+
+    def open(self) -> httpx2.AsyncClient:
+        return httpx2.AsyncClient(
+            event_hooks={"response": [_restrict]},  # before it looks for a redirect itself
+            # Shorter than any server's limit, or a call could meet a connection that closes.
+            limits=httpx2.Limits(keepalive_expiry=1.0),
+            trust_env=_proxied(self.config.url),
+        )
+
+    async def aclose(self) -> None:
+        if self.owner:
+            await self.owner.aclose()
+
+
+class _Shared(httpx2.AsyncBaseTransport):
+    """Sends a client's requests over the connections that are open for its user."""
+
+    def __init__(self, connections: _Connections, token: str | None) -> None:
+        self.connections, self.token = connections, token
+
+    async def handle_async_request(self, request: httpx2.Request) -> httpx2.Response:
+        return await self.connections.send(self.token, request)
+
+
+# Not set: every client has connections of its own.
+_connections: ContextVar[_Connections | None] = ContextVar("connections", default=None)
+
+
+def _proxied(url: str) -> bool:
+    """A proxy from the environment only passes https through. Over http it would read the token."""
+    return urlsplit(url).scheme == "https"
+
+
+def _http(
+    url: str,
+    token: str | None,
+    *hooks: Any,
+    session_header: str = "",
+) -> httpx2.AsyncClient:
+    connections = _connections.get()
     headers = {"Accept-Encoding": "identity"}
     if token:
         headers["Authorization"] = f"Bearer {token}"
@@ -608,8 +685,8 @@ def _http(url: str, token: str | None, *hooks: Any, session_header: str = "") ->
         headers=headers,
         timeout=TIMEOUT_S,
         event_hooks={"response": [_restrict, *hooks]},
-        # A proxy from the environment only passes https through. Over http it would read the token.
-        trust_env=urlsplit(url).scheme == "https",
+        transport=_Shared(connections, token) if connections else None,
+        trust_env=_proxied(url),
     )
 
 
@@ -713,13 +790,30 @@ async def _call(
     if outcome[0] is Reply.FORBIDDEN or _verdict(check.kind, outcome[0]) is Verdict.PASS:
         # Anyone can choose an older protocol version, which may have its own way to the tool.
         direct = await _call_directly(url, token, check, session_header)
-        if direct and direct[0] in _RAN and _verdict(check.kind, direct[0]) is not Verdict.PASS:
+        if direct and _outweighs(direct, check.kind):
             return direct
         if version in MODERN_PROTOCOL_VERSIONS:
-            reply, note = await _call(url, token, check, session_header, legacy=True)
-            if reply in _RAN:
-                return reply, f"{note} over an older protocol version"
+            older = await _call(url, token, check, session_header, legacy=True)
+            if _outweighs(older, check.kind):
+                return older[0], f"{older[1]} over an older protocol version"
     return outcome
+
+
+def _limited(outcome: tuple[Reply, str]) -> bool:
+    """Did the server turn the call away for its load? Then it never looked at the token."""
+    reply, why = outcome
+    return reply is Reply.ERROR and ("HTTP 429" in why or "HTTP 503" in why)
+
+
+def _outweighs(outcome: tuple[Reply, str], kind: str) -> bool:
+    """Does another way to the tool change what a refusal proved?
+
+    Another error doesn't: a correct server may not know the older form of a call.
+    """
+    reply, _ = outcome
+    if reply is Reply.ERROR:
+        return _limited(outcome)
+    return reply is not Reply.UNAUTHORIZED and _verdict(kind, reply) is not Verdict.PASS
 
 
 async def _call_directly(
@@ -736,62 +830,72 @@ async def _call_directly(
         "io.modelcontextprotocol/clientInfo": {"name": "mcp-authz-tester", "version": "0"},
         "io.modelcontextprotocol/clientCapabilities": {},
     }
-    note, unproven, status = " without connecting first", None, 0
+    note, unproven = " without connecting first", None
 
     def doubt(reply: Reply, why: str = "") -> None:
-        """Remember an answer that is not a 401. What proves nothing outweighs a refusal."""
-        nonlocal unproven
-        if unproven is None or unproven[0] is not Reply.ERROR:
-            unproven = reply, f"{note}{why}" if reply is Reply.ERROR else f"{why}{note}"
+        """Remember the answer that proves least, of those that are not a 401.
 
-    # As older clients do: without a version, or with one, which some servers demand.
-    for extra, older in (({"_meta": modern}, ""), ({}, ""), ({}, LATEST_HANDSHAKE_VERSION)):
-        if older and status == 401:  # the server looked at the token and not at the version
-            break
-        headers = {"Accept": "application/json, text/event-stream"}
-        if older:
-            headers["MCP-Protocol-Version"] = older
-        if extra:
-            headers |= {
-                "MCP-Protocol-Version": LATEST_MODERN_VERSION,
-                "Mcp-Method": "tools/call",
-                "Mcp-Name": encode_header_value(check.tool),
-            }
-        body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {**call, **extra}}
-        try:
-            async with (
-                asyncio.timeout(TIMEOUT_S),
-                _http(url, token, session_header=session_header) as http,
-                http.stream("POST", url, json=body, headers=headers) as response,
-            ):
-                status = response.status_code
-                if status >= 400 and _leaks(await response.aread(), check):
-                    return Reply.LEAKED, note
-                answer = await _answer(response)
-                if "result" in answer:
-                    reply, why = _reply(CallToolResult.model_validate(answer["result"]), check)
-                    if reply is not Reply.REFUSED:
-                        return reply, why + note
-                    doubt(reply, why)  # the tool may still run for the next form
-                    continue
-        except Exception as e:  # noqa: BLE001
-            return Reply.ERROR, f"{note} ({type(e).__name__})"
-        error = answer.get("error")
-        if _holds(check.marker, error, keys=True):
-            return Reply.LEAKED, note
-        if status == 401:  # the server refused this form of the call, but maybe not the next one
-            continue
-        code = error.get("code") if isinstance(error, dict) else None
-        if code == HEADER_MISMATCH:
-            # It looked at the call and not at the token. The tool needs headers that only its
-            # listing names.
-            doubt(Reply.ERROR, " (header mismatch)")
-        elif status == 403 and check.kind == "audience":  # it may have accepted the token
-            doubt(Reply.FORBIDDEN)
-        elif status < 300 and "error" in answer:  # as in _failure
-            doubt(Reply.REFUSED if code == INVALID_PARAMS else Reply.ERROR)
-        elif status < 400 or status >= 500 or status in (408, 429):
-            doubt(Reply.ERROR, f" (HTTP {status})")
+        A refusal by the tool is a good one for a bad token, so an error outweighs it. But for an
+        audience it shows that the token was accepted. A full server outweighs both.
+        """
+        nonlocal unproven
+        new = reply, f"{note}{why}" if reply is Reply.ERROR else f"{why}{note}"
+        if (
+            unproven is None
+            or _limited(new)
+            or (not _limited(unproven) and (unproven[0] is Reply.ERROR) != (check.kind == "token"))
+        ):
+            unproven = new
+
+    async with _http(url, token, session_header=session_header) as http:
+        # As older clients do: without a version, or with one, which some servers demand.
+        for extra, older in (({"_meta": modern}, ""), ({}, ""), ({}, LATEST_HANDSHAKE_VERSION)):
+            headers = {"Accept": "application/json, text/event-stream"}
+            if older:
+                headers["MCP-Protocol-Version"] = older
+            if extra:
+                headers |= {
+                    "MCP-Protocol-Version": LATEST_MODERN_VERSION,
+                    "Mcp-Method": "tools/call",
+                    "Mcp-Name": encode_header_value(check.tool),
+                }
+            body = {"jsonrpc": "2.0", "id": 1, "method": "tools/call", "params": {**call, **extra}}
+            try:
+                async with (
+                    asyncio.timeout(TIMEOUT_S),
+                    http.stream("POST", url, json=body, headers=headers) as response,
+                ):
+                    status = response.status_code
+                    if status >= 400 and _leaks(await response.aread(), check):
+                        return Reply.LEAKED, note
+                    answer = await _answer(response)
+                    if "result" in answer:
+                        reply, why = _reply(CallToolResult.model_validate(answer["result"]), check)
+                        if reply is not Reply.REFUSED:
+                            return reply, why + note
+                        doubt(reply, why)  # the tool may still run for the next form
+                        continue
+            except Exception as e:  # noqa: BLE001
+                doubt(Reply.ERROR, f" ({type(e).__name__})")
+                continue
+            error = answer.get("error")
+            if _holds(check.marker, error, keys=True):
+                return Reply.LEAKED, note
+            if (
+                status == 401
+            ):  # the server refused this form of the call, but maybe not the next one
+                continue
+            code = error.get("code") if isinstance(error, dict) else None
+            if code == HEADER_MISMATCH:
+                # It looked at the call and not at the token. The tool needs headers that only its
+                # listing names.
+                doubt(Reply.ERROR, " (header mismatch)")
+            elif status == 403 and check.kind == "audience":  # it may have accepted the token
+                doubt(Reply.FORBIDDEN)
+            elif status < 300 and "error" in answer:  # as in _failure
+                doubt(Reply.REFUSED if code == INVALID_PARAMS else Reply.ERROR)
+            elif status < 400 or status >= 500 or status in (408, 429):
+                doubt(Reply.ERROR, f" (HTTP {status})")
     return unproven
 
 

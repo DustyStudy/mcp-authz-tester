@@ -291,7 +291,7 @@ FAIL          sequence    delete_customer: the call with other arguments after '
 These replies count as a refusal:
 
 - `audience`: only HTTP 401. A 403 says the token was accepted but lacks a permission.
-- `audience` and `token`: if the server refuses the token while the tester connects, the tester also calls the tool directly, without connecting first. If it refuses only the call, the tester tries again as a client that knows older protocol versions. So one `token` check sends up to about 60 requests, one after another; if your server limits requests, the check can end as `INCONCLUSIVE`. If one of these calls works, the check is a `FAIL`.
+- `audience` and `token`: if the server refuses the token while the tester connects, the tester also calls the tool directly, without connecting first. If it refuses only the call, the tester tries again as a client that knows older protocol versions. So one `token` check sends about 60 to 130 requests, one after another. If your server limits requests, the check can end as `INCONCLUSIVE`. If one of these calls works, the check is a `FAIL`.
 - `token`: HTTP 401 or 403, a tool error or MCP error `-32602`.
 - `scope`, `access` and `cross_user`: a tool error, HTTP 403 or MCP error `-32602`, in reply to the tool call. Other MCP error codes can also mean an outage, so they give `INCONCLUSIVE`.
 - `sequence`: like `scope`, with `refusal` always set.

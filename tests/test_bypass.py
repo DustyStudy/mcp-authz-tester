@@ -1,12 +1,19 @@
 """Servers that let a denied call through in a way that one plain try doesn't show."""
 
 import asyncio
+import functools
 import html
 import json
+import socket
 import sys
+import threading
+import time
 
+import demo
 import jwt
+import notes_server
 import pytest
+import uvicorn
 from test_hostile import HIDDEN, INIT, JSON, LISTED, OK, run, serve, signed, text, tool_list
 
 from mcp_authz_tester import checks, cli
@@ -146,7 +153,7 @@ DISCOVER = {
 
 
 @pytest.mark.parametrize("public", [False, True])
-@pytest.mark.parametrize("needs", ["nothing", "version", "session"])
+@pytest.mark.parametrize("needs", ["nothing", "version", "session", "version, or a token"])
 def test_older_protocol_without_a_token_check_is_found(public, needs):
     """Public: everyone may connect, so only the tool call itself is refused."""
     newest = {}
@@ -161,6 +168,8 @@ def test_older_protocol_without_a_token_check_is_found(public, needs):
             result = {**OK["result"], "resultType": "complete"}
             return UNAUTHORIZED if denied else {"result": result}
         header = {"version": "mcp-protocol-version", "session": "mcp-session-id"}.get(needs)
+        if header is None and needs != "nothing":
+            return OK if "mcp-protocol-version" in newest["names"] else UNAUTHORIZED
         return OK if header is None or header in newest["names"] else (400, {}, b"")
 
     check = Check("token", "approve", "good", "", "SECRET")
@@ -348,6 +357,7 @@ TOOL_ERROR = {"result": {**REFUSED["result"], "resultType": "complete"}}
     [
         ((500, {}, b""), False),
         ({"error": {"code": -32020, "message": "x"}}, False),
+        ({"result": {"content": "unreadable"}}, False),
         (HIDDEN, False),
         (HIDDEN, True),
         (TOOL_ERROR, False),
@@ -455,3 +465,157 @@ def test_what_json_rpc_adds_to_an_http_error_is_no_leak(marker):
     with serve(answer, ids=ids) as url:
         reply, _ = asyncio.run(checks._call(url, "bad-token", check))
     assert reply is checks.Reply.FORBIDDEN
+
+
+NO_SESSION = {"error": {"code": -32000, "message": "no session"}}
+
+
+@pytest.mark.parametrize("connect", [None, (403, {}, b"")])
+@pytest.mark.parametrize(
+    ("modern", "older", "expected"),
+    [
+        (UNAUTHORIZED, (403, {}, b""), checks.Reply.FORBIDDEN),
+        (TOOL_ERROR, (500, {}, b""), checks.Reply.REFUSED),
+        (TOOL_ERROR, NO_SESSION, checks.Reply.REFUSED),
+        (UNAUTHORIZED, (429, {}, b""), checks.Reply.ERROR),
+        (UNAUTHORIZED, UNAUTHORIZED, checks.Reply.UNAUTHORIZED),
+        # A correct server need not know the older form of a call.
+        (UNAUTHORIZED, NO_SESSION, checks.Reply.UNAUTHORIZED),
+    ],
+)
+def test_audience_accepted_on_another_way_is_no_refusal(connect, modern, older, expected):
+    """The call itself gets HTTP 401 after connecting, but another way to the tool does not."""
+    newest = {}
+
+    def answer(method, denied):
+        if method == "server/discover":
+            return {"result": DISCOVER}
+        if method == "initialize":
+            return connect
+        if method != "tools/call" or not denied:
+            return OK if method == "tools/call" else None
+        calls.append(1)
+        if len(calls) == 1:
+            return UNAUTHORIZED
+        return modern if "_meta" in newest["params"] else older
+
+    calls = []
+    check = Check("audience", "approve", "good", "bad", "SECRET")
+    with serve(answer, newest=newest) as url:
+        reply, _ = asyncio.run(checks._call(url, "bad-token", check))
+    if connect and expected is checks.Reply.UNAUTHORIZED:
+        expected = checks.Reply.TURNED_AWAY  # with HTTP 403 while connecting as an older client
+    assert reply is expected
+
+
+def test_rate_limit_on_an_odd_form_of_a_token_proves_nothing():
+    newest = {}
+
+    def answer(method, _):
+        token = bearer(newest)
+        if method != "tools/call" or verified(token):
+            return OK if method == "tools/call" else None
+        odd = token and jwt.get_unverified_header(token)["alg"] == "nOnE"
+        return (429, {}, b"") if odd else UNAUTHORIZED
+
+    check = Check("token", "approve", "good", "", "SECRET")
+    with serve(answer, newest=newest) as url:
+        results = asyncio.run(checks.run(Config(url, None, {"good": signed()}, (check,))))
+    verdicts = {r.check.denied: r.verdict for r in results}
+    assert verdicts["an unsigned token (alg none)"] is Verdict.INCONCLUSIVE
+
+
+@pytest.mark.parametrize(("kind", "denied"), [("token", ""), ("audience", "bad")])
+@pytest.mark.parametrize("status", [429, 503])
+@pytest.mark.parametrize("full", [0, 1, 2])
+def test_a_full_server_proves_nothing_whatever_it_says_next(kind, denied, status, full):
+    """One form of the direct call meets the limit, and the others get another error."""
+    newest = {}
+
+    def answer(method, _):
+        if method != "tools/call" or bearer(newest) == good:
+            return OK if method == "tools/call" else None
+        if "mcp-session-id" in newest["names"]:
+            return UNAUTHORIZED
+        older = 2 if "mcp-protocol-version" in newest["names"] else 1
+        form = 0 if "_meta" in newest["params"] else older
+        return (status, {}, b"") if form == full else NO_SESSION
+
+    good = signed(sub="a")
+    tokens = {"good": good, "bad": signed(sub="a", aud="billing")}
+    check = Check(kind, "approve", "good", denied, "SECRET")
+    with serve(answer, newest=newest) as url:
+        results = asyncio.run(checks.run(Config(url, "api", tokens, (check,))))
+    assert {r.verdict for r in results} == {Verdict.INCONCLUSIVE}
+
+
+@pytest.mark.parametrize(("open_to_all", "expected"), [(False, Verdict.PASS), (True, Verdict.FAIL)])
+def test_a_connection_that_the_server_closed_loses_no_call(monkeypatch, open_to_all, expected):
+    """The server closes every connection after its answer, and doesn't say so."""
+    closing = functools.partial(uvicorn.Config, timeout_keep_alive=0)
+    monkeypatch.setattr(uvicorn, "Config", closing)
+    newest = {}
+
+    def answer(method, _):
+        if method != "tools/call":
+            return None
+        direct = open_to_all and "mcp-protocol-version" not in newest["names"]
+        return OK if direct or verified(bearer(newest)) else UNAUTHORIZED
+
+    check = Check("token", "approve", "good", "", "SECRET")
+    with serve(answer, newest=newest) as url:
+        results = asyncio.run(checks.run(Config(url, None, {"good": signed()}, (check,))))
+    assert {r.verdict for r in results} == {expected}
+
+
+def test_two_users_never_share_a_connection_or_a_cookie():
+    good, used, newest = signed(sub="a"), {}, {}
+
+    def answer(method, _):
+        used.setdefault(bearer(newest), set()).add(newest["client"])
+        assert "cookie" not in newest["names"]
+        if method == "tools/list":
+            return tool_list("approve")
+        if method != "tools/call":
+            return None
+        accepted = bearer(newest) == good
+        document = json.dumps({"jsonrpc": "2.0", "id": ids[-1], **(OK if accepted else REFUSED)})
+        return (200, {**JSON, "set-cookie": "user=1"}, document.encode())
+
+    ids = []
+    tokens = {"good": good, "bad": "bad-token"}
+    tool = Tool("approve", ("good",), "SECRET")
+    checked = (
+        Check("token", "approve", "good", "", "SECRET"),
+        Check("scope", "approve", "good", "bad", "SECRET"),
+    )
+    with serve(answer, ids=ids, newest=newest) as url:
+        config = Config(url, None, tokens, checked, ("bad", "good"), (tool,))
+        results = asyncio.run(checks.run(config))
+    assert {r.verdict for r in results} == {Verdict.PASS}
+    made_up = set().union(*(used[t] for t in used if t not in tokens.values()))
+    assert not used[good] & used["bad-token"]
+    assert not made_up & (used[good] | used["bad-token"])
+
+
+def test_shared_connections_use_the_proxy_for_https_only(monkeypatch):
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+    for url, proxied in (("https://a.example/mcp", True), ("http://a.example/mcp", False)):
+        assert checks._Connections(Config(url, None, {})).open().trust_env is proxied
+
+
+def test_server_that_allows_only_two_connections_can_be_tested():
+    with socket.create_server(("127.0.0.1", 0)) as sock:
+        url = f"http://127.0.0.1:{sock.getsockname()[1]}/mcp"
+        app = notes_server.build(url, ()).streamable_http_app()
+        options = uvicorn.Config(app, log_level="critical", limit_concurrency=2)
+        server = uvicorn.Server(options)
+        thread = threading.Thread(target=server.run, kwargs={"sockets": [sock]}, daemon=True)
+        thread.start()
+        while not server.started:
+            time.sleep(0.02)
+        results = asyncio.run(checks.run(demo.config(url)))
+        server.should_exit = server.force_exit = True
+        thread.join(5)
+    assert {r.verdict for r in results} == {Verdict.PASS}
